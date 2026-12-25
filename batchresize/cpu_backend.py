@@ -102,6 +102,23 @@ class CpuEngine:
         from .resampling import resample_cpu
         return resample_cpu(img, plan, self.filter)
 
+    # -- enhancements --------------------------------------------------------
+    def apply_chroma_denoise(self, img: np.ndarray, radius: float = 1.8) -> np.ndarray:
+        from .enhancements import apply_chroma_denoise
+        return apply_chroma_denoise(img, radius=radius, is_bgr=True)
+
+    def apply_vibrance(self, img: np.ndarray, amount: float = 0.20) -> np.ndarray:
+        from .enhancements import apply_vibrance
+        return apply_vibrance(img, amount=amount, is_bgr=True)
+
+    def apply_clarity(self, img: np.ndarray, amount: float = 0.28, radius: float = 4.0) -> np.ndarray:
+        from .enhancements import apply_clarity
+        return apply_clarity(img, amount=amount, radius=radius, is_bgr=True)
+
+    def apply_auto_levels(self, img: np.ndarray, clip_percent: float = 0.001) -> np.ndarray:
+        from .enhancements import apply_auto_levels
+        return apply_auto_levels(img, clip_percent=clip_percent, is_bgr=True)
+
     # -- encode --------------------------------------------------------------
     def encode(self, img: np.ndarray, quality: int, subsampling: int,
                qtables: tuple[list[int], list[int]] | None = None) -> bytes:

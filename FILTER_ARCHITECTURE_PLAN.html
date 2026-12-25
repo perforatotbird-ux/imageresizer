@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>План архитектуры фильтров улучшения изображений — batchresize</title>
+    <style>
+        :root {
+            --bg-primary: #0f172a;
+            --bg-secondary: #1e293b;
+            --bg-card: #1e293b;
+            --border-color: #334155;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent-blue: #38bdf8;
+            --accent-green: #4ade80;
+            --accent-purple: #c084fc;
+            --accent-amber: #fbbf24;
+            --accent-pink: #f472b6;
+            --badge-bg: rgba(56, 189, 248, 0.15);
+            --completed-bg: rgba(74, 222, 128, 0.08);
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            padding: 2rem 1rem;
+        }
+
+        .container {
+            max-width: 1100px;
+            margin: 0 auto;
+        }
+
+        header {
+            margin-bottom: 2rem;
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 1.5rem;
+        }
+
+        .header-title-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        h1 {
+            font-size: 2rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, var(--accent-blue), var(--accent-purple));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .subtitle {
+            color: var(--text-secondary);
+            margin-top: 0.5rem;
+            font-size: 1.05rem;
+        }
+
+        /* Progress Card */
+        .progress-card {
+            background-color: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 1.5rem;
+            margin-bottom: 2rem;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.25);
+        }
+
+        .progress-stats {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.75rem;
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .progress-bar-container {
+            width: 100%;
+            height: 14px;
+            background-color: #0f172a;
+            border-radius: 7px;
+            overflow: hidden;
+            position: relative;
+        }
+
+        .progress-bar {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--accent-blue), var(--accent-green));
+            border-radius: 7px;
+            transition: width 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        .metrics-row {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+            margin-top: 1.25rem;
+        }
+
+        .metric-box {
+            background: rgba(15, 23, 42, 0.6);
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            border-left: 3px solid var(--accent-blue);
+        }
+
+        .metric-box.green { border-color: var(--accent-green); }
+        .metric-box.purple { border-color: var(--accent-purple); }
+        .metric-box.amber { border-color: var(--accent-amber); }
+
+        .metric-label {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .metric-val {
+            font-size: 1.15rem;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-top: 0.25rem;
+        }
+
+        /* Controls */
+        .controls-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1.5rem;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        .filter-buttons {
+            display: flex;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+        }
+
+        .filter-btn {
+            background-color: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            color: var(--text-secondary);
+            padding: 0.4rem 0.9rem;
+            border-radius: 6px;
+            font-size: 0.9rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .filter-btn:hover {
+            color: var(--text-primary);
+            border-color: var(--accent-blue);
+        }
+
+        .filter-btn.active {
+            background-color: var(--accent-blue);
+            color: #0f172a;
+            border-color: var(--accent-blue);
+            font-weight: 600;
+        }
+
+        .btn-reset {
+            background: none;
+            border: 1px solid #ef4444;
+            color: #ef4444;
+            padding: 0.4rem 0.9rem;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .btn-reset:hover {
+            background-color: rgba(239, 68, 68, 0.15);
+        }
+
+        /* Phase Sections */
+        .phase-section {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            margin-bottom: 1.5rem;
+            overflow: hidden;
+            transition: border-color 0.2s ease;
+        }
+
+        .phase-header {
+            padding: 1.25rem 1.5rem;
+            background: rgba(30, 41, 59, 0.7);
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .phase-header:hover {
+            background: rgba(51, 65, 85, 0.5);
+        }
+
+        .phase-title-group {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        .phase-title {
+            font-size: 1.25rem;
+            font-weight: 700;
+        }
+
+        .phase-badge {
+            font-size: 0.75rem;
+            padding: 0.2rem 0.6rem;
+            border-radius: 12px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        .badge-zero { background: rgba(74, 222, 128, 0.2); color: var(--accent-green); }
+        .badge-fast { background: rgba(56, 189, 248, 0.2); color: var(--accent-blue); }
+        .badge-pyramid { background: rgba(192, 132, 252, 0.2); color: var(--accent-purple); }
+        .badge-lut { background: rgba(251, 191, 36, 0.2); color: var(--accent-amber); }
+
+        .phase-content {
+            padding: 1.5rem;
+        }
+
+        .phase-desc {
+            color: var(--text-secondary);
+            font-size: 0.95rem;
+            margin-bottom: 1.25rem;
+            border-left: 3px solid var(--border-color);
+            padding-left: 1rem;
+        }
+
+        /* Task List */
+        .task-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 0.6rem;
+        }
+
+        .task-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 0.9rem;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            background-color: rgba(15, 23, 42, 0.4);
+            border: 1px solid transparent;
+            transition: all 0.2s ease;
+        }
+
+        .task-item:hover {
+            border-color: var(--border-color);
+            background-color: rgba(15, 23, 42, 0.7);
+        }
+
+        .task-item.completed {
+            background-color: var(--completed-bg);
+            border-color: rgba(74, 222, 128, 0.2);
+        }
+
+        .task-item.completed .task-label {
+            text-decoration: line-through;
+            color: var(--text-secondary);
+        }
+
+        .task-checkbox {
+            appearance: none;
+            -webkit-appearance: none;
+            width: 20px;
+            height: 20px;
+            border: 2px solid #64748b;
+            border-radius: 5px;
+            background-color: transparent;
+            cursor: pointer;
+            position: relative;
+            margin-top: 2px;
+            flex-shrink: 0;
+            transition: all 0.2s ease;
+        }
+
+        .task-checkbox:checked {
+            background-color: var(--accent-green);
+            border-color: var(--accent-green);
+        }
+
+        .task-checkbox:checked::after {
+            content: "";
+            position: absolute;
+            left: 6px;
+            top: 2px;
+            width: 4px;
+            height: 9px;
+            border: solid #0f172a;
+            border-width: 0 2px 2px 0;
+            transform: rotate(45deg);
+        }
+
+        .task-info {
+            flex-grow: 1;
+        }
+
+        .task-label {
+            font-size: 0.95rem;
+            font-weight: 500;
+            cursor: pointer;
+        }
+
+        .task-details {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin-top: 0.25rem;
+        }
+
+        .task-tag {
+            display: inline-block;
+            font-size: 0.7rem;
+            padding: 0.1rem 0.4rem;
+            border-radius: 4px;
+            background: rgba(255, 255, 255, 0.08);
+            color: #cbd5e1;
+            margin-left: 0.5rem;
+            font-family: monospace;
+        }
+
+        /* Code snippets inside cards */
+        .code-box {
+            background: #090d16;
+            border: 1px solid #1e293b;
+            border-radius: 6px;
+            padding: 0.75rem 1rem;
+            font-family: Consolas, Monaco, "Courier New", monospace;
+            font-size: 0.85rem;
+            color: #e2e8f0;
+            margin-top: 0.75rem;
+            overflow-x: auto;
+        }
+
+        footer {
+            margin-top: 3rem;
+            text-align: center;
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            border-top: 1px solid var(--border-color);
+            padding-top: 1.5rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="header-title-row">
+                <div>
+                    <h1>План архитектуры новых фильтров</h1>
+                    <p class="subtitle">Высокопроизводительное улучшение качества картинок для <code>batchresize</code></p>
+                </div>
+            </div>
+        </header>
+
+        <!-- Progress Overview -->
+        <section class="progress-card">
+            <div class="progress-stats">
+                <span>Общий прогресс внедрения</span>
+                <span id="progress-percent">0%</span>
+            </div>
+            <div class="progress-bar-container">
+                <div class="progress-bar" id="progress-bar"></div>
+            </div>
+            <div class="metrics-row">
+                <div class="metric-box">
+                    <div class="metric-label">Выполнено задач</div>
+                    <div class="metric-val" id="tasks-count">0 / 24</div>
+                </div>
+                <div class="metric-box green">
+                    <div class="metric-label">Целевой бюджет GPU</div>
+                    <div class="metric-val">&lt; 1.0 мс (Все фильтры)</div>
+                </div>
+                <div class="metric-box purple">
+                    <div class="metric-label">Архитектура памяти</div>
+                    <div class="metric-val">Zero PCIe Roundtrip</div>
+                </div>
+                <div class="metric-box amber">
+                    <div class="metric-label">Точность квантования</div>
+                    <div class="metric-val">32-bit float &rarr; TPDF Dither</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Controls -->
+        <div class="controls-row">
+            <div class="filter-buttons">
+                <button class="filter-btn active" data-filter="all">Все фазы</button>
+                <button class="filter-btn" data-filter="phase-1">Фаза 1: Dithering</button>
+                <button class="filter-btn" data-filter="phase-2">Фаза 2: Chroma Denoise</button>
+                <button class="filter-btn" data-filter="phase-3">Фаза 3: Vibrance</button>
+                <button class="filter-btn" data-filter="phase-4">Фаза 4: Clarity</button>
+                <button class="filter-btn" data-filter="phase-5">Фаза 5: Auto-Levels</button>
+                <button class="filter-btn" data-filter="phase-6">Фаза 6: Presets & CLI</button>
+            </div>
+            <button class="btn-reset" id="btn-reset">Сбросить отметки</button>
+        </div>
+
+        <!-- Phase 1 -->
+        <section class="phase-section" data-phase="phase-1">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 1: Dithering (Устранение полос на градиентах)</h2>
+                </div>
+                <span class="phase-badge badge-zero">GPU: 0.00 мс (Fused)</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Встраивание треугольного шума (TPDF) непосредственно в ядро квантования float32 &rarr; uint8. Полностью устраняет ступенчатые полосы (color banding) на гладком небе, студийных фонах и градиентах без замедления.
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-1-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-1-1">1.1. Реализовать бессеточный PCG/Murmur3 псевдослучайный генератор в CUDA</label>
+                            <div class="task-details">Генерация шума по <code>(x, y, channel)</code> в регистрах ядра без чтения глобальной памяти.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-1-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-1-2">1.2. Встроить TPDF Dither в ядро linear_to_srgb_u8 и rs_v_lin</label>
+                            <div class="task-details">Формула: <code>val_u8 = clamp(round(lin2srgb(val) * 255.0f + (r1 + r2 - 1.0f)), 0, 255)</code>.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-1-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-1-3">1.3. Векторизованный аналог дизеринга на CPU</label>
+                            <div class="task-details">Быстрое добавление треугольного шума в <code>linear_to_srgb()</code> через векторизованный NumPy.</div>
+                            <span class="task-tag">batchresize/color_management.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-1-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-1-4">1.4. Модульные тесты дизеринга</label>
+                            <div class="task-details">Тестирование устранения ступеней квантования на длинных плавных градиентах и проверка $E[d] = 0$.</div>
+                            <span class="task-tag">tests/test_dither.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Phase 2 -->
+        <section class="phase-section" data-phase="phase-2">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 2: Chroma Denoise (Удаление цветного шума)</h2>
+                </div>
+                <span class="phase-badge badge-fast">GPU: ~0.18 мс</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Подавление хроматического цифрового шума (красных/синих пятен в тенях) через сепарабельное размытие исключительно каналов цветности $Cb$ и $Cr$. Канал яркости $Y$ не затрагивается, что гарантирует 100% сохранение резкости мелких деталей и волос.
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-2-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-2-1">2.1. CUDA ядра пре-ресайз размытия хромы (chroma_denoise_h / chroma_denoise_v)</label>
+                            <div class="task-details">Сепарабельный 2-проходный фильтр с зеркалированием BORDER_REFLECT_101 для 2 каналов (Cb, Cr).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-2-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-2-2">2.2. Метод apply_chroma_denoise в GpuEngine</label>
+                            <div class="task-details">Пакетное выполнение без выгрузки на хост с поддержкой пресетов <code>weak</code> (&sigma;=1.0), <code>standard</code> (&sigma;=1.8), <code>strong</code> (&sigma;=2.8).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-2-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-2-3">2.3. CPU эквивалент на базе cv2.split/GaussianBlur/merge</label>
+                            <div class="task-details">Синхронная логика для fallback-режимов на процессоре.</div>
+                            <span class="task-tag">batchresize/cpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-2-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-2-4">2.4. Тесты сохранения яркости и подавления цветного шума</label>
+                            <div class="task-details">Тест-ассерт: <code>MAE(Y_before, Y_after) == 0.0</code> (яркость бинарно неприкасаема), подавление дисперсии в Cb/Cr.</div>
+                            <span class="task-tag">tests/test_chroma_denoise.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Phase 3 -->
+        <section class="phase-section" data-phase="phase-3">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 3: Vibrance (Умная насыщенность с защитой кожи)</h2>
+                </div>
+                <span class="phase-badge badge-fast">GPU: ~0.04 мс</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Адаптивное увеличение насыщенности блеклых оттенков с автоматическим обнаружением и защитой оттенков человеческой кожи (warm/peach tones) от превращения в пережаренный морковный цвет.
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-3-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-3-1">3.1. CUDA ядро vibrance_apply с детектором скинтонов</label>
+                            <div class="task-details">1 поток на пиксель, чистое ALU в регистрах: $S = (max - min)/max$, эллиптический детектор кожи в CbCr.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-3-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-3-2">3.2. Метод apply_vibrance в GpuEngine</label>
+                            <div class="task-details">Прием параметра <code>vibrance: float</code> (от -1.0 до 1.0, типично 0.15..0.25).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-3-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-3-3">3.3. CPU векторизованная реализация Vibrance</label>
+                            <div class="task-details">NumPy реализация с аналогичной формулой защиты скинтонов.</div>
+                            <span class="task-tag">batchresize/cpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-3-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-3-4">3.4. Тесты защиты оттенков кожи и нейтральных серых</label>
+                            <div class="task-details">Тестирование: чистый серый R=G=B не приобретает оттенок; скинтоны усиливаются в 3–5 раз слабее синего неба.</div>
+                            <span class="task-tag">tests/test_vibrance.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Phase 4 -->
+        <section class="phase-section" data-phase="phase-4">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 4: Clarity (Локальный микроконтраст в полутонах)</h2>
+                </div>
+                <span class="phase-badge badge-pyramid">GPU: ~0.28 мс</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Усиление микроконтраста в средних тонах без ореолов вокруг контрастных границ и без клиппинга глубоких теней и ярких светов. Придает фотографиям фактуру и объем дорогой оптики.
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-4-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-4-1">4.1. CUDA быстрое пирамидальное низкочастотное сглаживание (Downsample &times;4 &rarr; Blur &rarr; Upsample)</label>
+                            <div class="task-details">Позволяет эмулировать огромный радиус &sigma;=20..30 за доли миллисекунды без тяжелой 60-точечной свертки.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-4-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-4-2">4.2. S-образная нелинейная кривая усиления полутонов</label>
+                            <div class="task-details">Мягкое насыщение микроконтраста: $\Delta Y / (1 + |\Delta Y|/S_{limit})$ с защитой теней и бликов.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-4-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-4-3">4.3. Метод apply_clarity в GpuEngine и CPU аналог</label>
+                            <div class="task-details">Пресеты <code>weak</code> (0.15), <code>standard</code> (0.28), <code>strong</code> (0.45).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-4-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-4-4">4.4. Тесты контроля пересветов и ореолов</label>
+                            <div class="task-details">Проверка отсутствия гало на контрастных ступеньках и сохранения диапазона [0, 255].</div>
+                            <span class="task-tag">tests/test_clarity.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Phase 5 -->
+        <section class="phase-section" data-phase="phase-5">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 5: Auto-Levels (Адаптивный динамический диапазон)</h2>
+                </div>
+                <span class="phase-badge badge-lut">GPU: ~0.10 мс</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Автоматическая нормализация контраста и растяжение динамического диапазона с отсечением 0.1% экстремальных пикселей. Убирает блеклость и серую пелену на недоэкспонированных кадрах.
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-5-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-5-1">5.1. Быстрое параллельное построение 64-биновой гистограммы в CUDA</label>
+                            <div class="task-details">Сбор гистограммы яркости Y с использованием <code>atomicAdd</code> в shared memory (0.05 мс).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-5-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-5-2">5.2. Адаптивная таблица ремаппинга (LUT) с порогом активации</label>
+                            <div class="task-details">Если динамический диапазон уже широк ($P_{white} - P_{black} > 240$), коррекция не пережимает кадр.</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-5-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-5-3">5.3. Метод apply_auto_levels в GpuEngine и CPU векторизация</label>
+                            <div class="task-details">Поддержка настраиваемого процента отсечки <code>clip_percent</code> (по умолчанию 0.1%).</div>
+                            <span class="task-tag">batchresize/gpu_backend.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-5-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-5-4">5.4. Тесты растяжения гистограммы на тусклых изображениях</label>
+                            <div class="task-details">Проверка: сжатый диапазон [50..200] корректно растягивается до [0..255].</div>
+                            <span class="task-tag">tests/test_auto_levels.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Phase 6 -->
+        <section class="phase-section" data-phase="phase-6">
+            <div class="phase-header">
+                <div class="phase-title-group">
+                    <h2 class="phase-title">Фаза 6: Оркестрация в пайплайне, CLI и пресеты</h2>
+                </div>
+                <span class="phase-badge badge-fast">Интеграция</span>
+            </div>
+            <div class="phase-content">
+                <p class="phase-desc">
+                    Объединение всех фильтров в модульный блок конфигурации <code>EnhanceConfig</code>, добавление CLI-аргументов и готовых профессиональных профилей (портрет, пейзаж, предметка, web-сочность).
+                </p>
+                <ul class="task-list">
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-6-1">
+                        <div class="task-info">
+                            <label class="task-label" for="task-6-1">6.1. Модуль конфигурации batchresize/enhancements.py</label>
+                            <div class="task-details">Датаклассы параметров, валидация границ, сериализация в отчет <code>report.json</code>.</div>
+                            <span class="task-tag">batchresize/enhancements.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-6-2">
+                        <div class="task-info">
+                            <label class="task-label" for="task-6-2">6.2. Внедрение CLI флагов и пресетов в batchresize/cli.py</label>
+                            <div class="task-details">Флаги <code>--dither</code>, <code>--chroma-denoise</code>, <code>--clarity</code>, <code>--vibrance</code>, <code>--auto-levels</code>, <code>--enhance-preset</code>.</div>
+                            <span class="task-tag">batchresize/cli.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-6-3">
+                        <div class="task-info">
+                            <label class="task-label" for="task-6-3">6.3. Интеграция в GPU batch pipeline и CPU fallback</label>
+                            <div class="task-details">Оптимальный порядок: Pre-resize (Chroma Denoise) &rarr; Resize &rarr; Auto-Levels &rarr; Clarity &rarr; Sharpen &rarr; Vibrance &rarr; Dither &rarr; Encode.</div>
+                            <span class="task-tag">batchresize/pipeline.py</span>
+                        </div>
+                    </li>
+                    <li class="task-item">
+                        <input type="checkbox" class="task-checkbox" checked id="task-6-4">
+                        <div class="task-info">
+                            <label class="task-label" for="task-6-4">6.4. Сквозное тестирование на реальном датасете и замер скорости</label>
+                            <div class="task-details">Тестирование 133 кадров на датасете Elena: скорость не ниже 20 кадр/с со всеми активными улучшениями.</div>
+                            <span class="task-tag">tests/test_gpu_enhancements.py</span>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <footer>
+            <code>batchresize</code> &bull; Высокопроизводительный пакетный процессинг изображений (CUDA + CPU) &bull; 2026
+        </footer>
+    </div>
+
+    <script>
+        const STORAGE_KEY = 'batchresize_filter_architecture_plan_state';
+
+        // Load saved state
+        function loadState() {
+            try {
+                const saved = localStorage.getItem(STORAGE_KEY);
+                if (saved !== null) return JSON.parse(saved);
+            } catch (e) {}
+            const def = {};
+            document.querySelectorAll('.task-checkbox').forEach(cb => {
+                if (cb.hasAttribute('checked') || cb.checked) {
+                    def[cb.id] = true;
+                }
+            });
+            return def;
+        }
+
+        // Save state
+        function saveState(state) {
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            } catch (e) {}
+        }
+
+        const state = loadState();
+        const checkboxes = document.querySelectorAll('.task-checkbox');
+        const progressBar = document.getElementById('progress-bar');
+        const progressPercent = document.getElementById('progress-percent');
+        const tasksCount = document.getElementById('tasks-count');
+
+        function updateProgress() {
+            let total = checkboxes.length;
+            let completed = 0;
+
+            checkboxes.forEach(cb => {
+                const item = cb.closest('.task-item');
+                if (state[cb.id]) {
+                    cb.checked = true;
+                    item.classList.add('completed');
+                    completed++;
+                } else {
+                    cb.checked = false;
+                    item.classList.remove('completed');
+                }
+            });
+
+            const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+            progressBar.style.width = percent + '%';
+            progressPercent.textContent = percent + '%';
+            tasksCount.textContent = completed + ' / ' + total;
+        }
+
+        // Checkbox change listener
+        checkboxes.forEach(cb => {
+            cb.addEventListener('change', () => {
+                state[cb.id] = cb.checked;
+                saveState(state);
+                updateProgress();
+            });
+        });
+
+        // Reset button
+        document.getElementById('btn-reset').addEventListener('click', () => {
+            if (confirm('Сбросить все отметки выполнения?')) {
+                for (let key in state) delete state[key];
+                saveState(state);
+                updateProgress();
+            }
+        });
+
+        // Filtering
+        const filterBtns = document.querySelectorAll('.filter-btn');
+        const phaseSections = document.querySelectorAll('.phase-section');
+
+        filterBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                filterBtns.forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+
+                const filter = btn.dataset.filter;
+                phaseSections.forEach(section => {
+                    if (filter === 'all' || section.dataset.phase === filter) {
+                        section.style.display = 'block';
+                    } else {
+                        section.style.display = 'none';
+                    }
+                });
+            });
+        });
+
+        // Collapsible phase headers
+        document.querySelectorAll('.phase-header').forEach(header => {
+            header.addEventListener('click', () => {
+                const content = header.nextElementSibling;
+                content.style.display = content.style.display === 'none' ? 'block' : 'none';
+            });
+        });
+
+        // Initial render
+        updateProgress();
+    </script>
+</body>
+</html>

@@ -7,25 +7,56 @@ import time
 from typing import Callable, Optional, Tuple
 import numpy as np
 
-SIZE_PATTERN = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)$")
+SIZE_PATTERN = re.compile(r"^([0-9]+(?:[\.,][0-9]+)?)\s*([a-zA-Zа-яА-ЯёЁ]*)$")
 
 UNIT_MULTIPLIERS = {
     "": 1,
     "b": 1,
     "byte": 1,
     "bytes": 1,
+    "б": 1,
+    "байт": 1,
+    "байта": 1,
+    "байтов": 1,
     # Decimal SI units (1 KB = 1000 bytes)
     "kb": 1_000,
     "k": 1_000,
+    "кб": 1_000,
+    "к": 1_000,
     "mb": 1_000_000,
     "m": 1_000_000,
+    "мб": 1_000_000,
+    "м": 1_000_000,
     "gb": 1_000_000_000,
     "g": 1_000_000_000,
+    "гб": 1_000_000_000,
+    "г": 1_000_000_000,
     # Binary IEC units (1 KiB = 1024 bytes)
     "kib": 1_024,
+    "киб": 1_024,
     "mib": 1_048_576,
+    "миб": 1_048_576,
     "gib": 1_073_741_824,
+    "гиб": 1_073_741_824,
 }
+
+
+def format_size(bytes_count: int | float) -> str:
+    """Format bytes into readable string (e.g. '800 KB', '1.5 MB')."""
+    if bytes_count < 1000:
+        return f"{int(bytes_count)} B"
+    elif bytes_count < 1_000_000:
+        val = bytes_count / 1000
+        formatted = f"{val:.2f}".rstrip("0").rstrip(".")
+        return f"{formatted} KB"
+    elif bytes_count < 1_000_000_000:
+        val = bytes_count / 1_000_000
+        formatted = f"{val:.2f}".rstrip("0").rstrip(".")
+        return f"{formatted} MB"
+    else:
+        val = bytes_count / 1_000_000_000
+        formatted = f"{val:.2f}".rstrip("0").rstrip(".")
+        return f"{formatted} GB"
 
 
 def parse_size_bytes(value: str | int | float) -> int:
@@ -50,7 +81,7 @@ def parse_size_bytes(value: str | int | float) -> int:
         raise ValueError(f"cannot parse size string {value!r} (expected e.g. '500KB', '500KiB', '2MB')")
 
     num_str, unit_str = match.groups()
-    num = float(num_str)
+    num = float(num_str.replace(",", "."))
     if num <= 0:
         raise ValueError(f"size limit must be positive, got {value!r}")
 

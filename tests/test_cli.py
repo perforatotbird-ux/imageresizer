@@ -69,6 +69,29 @@ def test_cli_rejects_same_in_out(tmp_path):
         main(["-i", str(tmp_path), "-o", str(tmp_path)])
 
 
+def test_no_args_opens_gui_without_launcher_menu(monkeypatch):
+    import sys
+    import types
+    from batchresize import cli
+
+    called = []
+    stub_gui = types.SimpleNamespace(main=lambda: called.append("gui") or 0)
+    monkeypatch.setattr(cli, "_tkinter_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "batchresize.gui", stub_gui)
+    assert main([]) == 0
+    assert called == ["gui"]
+
+    # Without local tkinter, no-args launch goes through the external-GUI launcher.
+    monkeypatch.setattr(cli, "_tkinter_available", lambda: False)
+    monkeypatch.setattr(cli, "_launch_gui_elsewhere", lambda: called.append("elsewhere") or 0)
+    assert main([]) == 0
+    assert called == ["gui", "elsewhere"]
+
+    bat = (Path(__file__).resolve().parents[1] / "run.bat").read_text(encoding="utf-8")
+    assert "batchresize.launcher" not in bat
+    assert "-m batchresize --gui" in bat
+
+
 def test_cli_rejects_bad_quality(tmp_path):
     with pytest.raises(SystemExit):
         main(["-i", str(tmp_path), "-o", str(tmp_path / "o"),

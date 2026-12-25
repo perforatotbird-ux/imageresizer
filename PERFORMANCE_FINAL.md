@@ -202,8 +202,9 @@ on small synthetic images and does not describe this corpus. `README.md`'s
 test count now matches at 392 / 5, but throughput claims should always name
 corpus, resolution, backend and cache state.
 
-The original correctness findings AUD-001, AUD-002 and AUD-003 are outside
-this performance work and remain open.
+The correctness findings AUD-001 and AUD-002 were fixed before this
+performance work, and AUD-003 was retracted as a false positive (see
+`AUDIT_REPORT_CURRENT.md` and `AUDIT_FINDINGS.json`); none of them is open.
 
 ## 8. Recommendations
 

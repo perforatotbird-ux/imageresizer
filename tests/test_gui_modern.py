@@ -123,7 +123,7 @@ def test_modern_size_limit_caps_output_size(app,tmp_path):
     assert args[args.index('--max-file-size')+1]=='60KB'
     assert args[args.index('--min-quality')+1]=='30'
     app._start();wait(app)
-    files=list(out.glob('*.jpg'));assert files
+    files=list((out/src.name).glob('*.jpg'));assert files
     for f in files:
         assert f.stat().st_size<=60_000,f'{f.name} is {f.stat().st_size} bytes'
 
@@ -153,7 +153,7 @@ def test_modern_same_as_source_preset(app,tmp_path):
     args=app._build_arguments()
     assert args[args.index('--quality')+1]=='source'
     app._start();wait(app)
-    assert (out/'a.jpg').exists()
+    assert (out/src.name/'a.jpg').exists()
 
 
 def test_modern_cooperative_cancel_IPC(app):
@@ -187,7 +187,10 @@ def test_modern_GUI_import_without_site_packages():
     import subprocess
     root=Path(__file__).resolve().parents[1]
     code='import batchresize.gui,batchresize.ui_view,sys; assert not any(n in sys.modules for n in ("numpy","cupy","PIL","requests","tkdesigner"))'
-    result=subprocess.run([sys.executable,'-S','-c',code],env=dict(os.environ,PYTHONPATH=str(root)),capture_output=True,text=True)
+    # Include venv root (not site-packages) so bundled tkinter is found under -S.
+    venv_root=Path(sys.executable).resolve().parent.parent
+    pythonpath=os.pathsep.join([str(root),str(venv_root)])
+    result=subprocess.run([sys.executable,'-S','-c',code],env=dict(os.environ,PYTHONPATH=pythonpath),capture_output=True,text=True)
     assert result.returncode==0,result.stderr
 
 

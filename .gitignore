@@ -20,3 +20,12 @@ report.json
 
 # generated graphify knowledge graph
 graphify-out/
+
+# UI theme preference
+.batchresize-ui.json
+
+# neural upscaler weights (re-download with: python -m batchresize --upscale-download-all)
+models/
+
+# local ZIP backups created by tools/backup_app.py
+backups/

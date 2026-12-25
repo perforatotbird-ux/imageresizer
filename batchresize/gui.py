@@ -8,6 +8,7 @@ that has CuPy, nvImageCodec and the rest of the GPU stack installed.
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
@@ -96,6 +97,8 @@ class BatchResizeUI(tk.Tk):
         self._reader: threading.Thread | None = None
         self._start_time = 0.0
         self._stopping = False
+        self._initializing = True
+        self._last_warnings: list[str] = []
 
         self.worker = find_worker_python() or Path(sys.executable)
 
@@ -125,6 +128,14 @@ class BatchResizeUI(tk.Tk):
         self.web_srgb_var = tk.BooleanVar(value=False)
         self.linear_light_var = tk.BooleanVar(value=False)
         self.write_mode_var = tk.StringVar(value="overwrite")
+
+        self.enhance_preset_var = tk.StringVar(value="off")
+        self.chroma_denoise_var = tk.StringVar(value="off")
+        self.clarity_var = tk.StringVar(value="off")
+        self.vibrance_var = tk.StringVar(value="0")
+        self.auto_levels_var = tk.BooleanVar(value=False)
+        self.dither_var = tk.BooleanVar(value=True)
+        self._updating_enhance_preset = False
 
         cpu_cores = os.cpu_count() or 8
         self.backend_var = tk.StringVar(value="auto")
@@ -179,8 +190,33 @@ class BatchResizeUI(tk.Tk):
         self._large_preview = None
         self._input_preview_after = None
 
+        from . import upscale as up
+        self.up_input_var = tk.StringVar(value=str(DEFAULT_INPUT))
+        self.up_output_var = tk.StringVar(value=str(DEFAULT_OUTPUT))
+        self.up_preset_var = tk.StringVar(value=up.PRESETS["photo_x4_fast"]["title"])
+        self.up_model_var = tk.StringVar(value="")
+        self.up_device_var = tk.StringVar(value="auto")
+        self.up_tile_var = tk.StringVar(value="0")
+        self.up_overlap_var = tk.StringVar(value="16")
+        self.up_threads_var = tk.StringVar(value="0")
+        self.up_format_var = tk.StringVar(value="png")
+        self.up_jpeg_quality_var = tk.StringVar(value="92")
+        self.up_suffix_var = tk.StringVar(value="_upscaled")
+        self.up_alpha_var = tk.StringVar(value="lanczos")
+        self.up_sharpen_var = tk.StringVar(value="off")
+        self.up_max_side_var = tk.StringVar(value="")
+        self.up_limit_var = tk.StringVar(value="")
+        self.up_skip_existing_var = tk.BooleanVar(value=True)
+        self.up_overwrite_var = tk.BooleanVar(value=False)
+        self.up_status_var = tk.StringVar(value="Upscale: выберите модель и папки")
+        self.up_model_info_var = tk.StringVar(value="")
+        self.up_bench_var = tk.StringVar(value="Бенчмарк не запускался")
+        self._last_bench: dict | None = None
+
         self._load_profile_store()
         self._build()
+        self._upscale_refresh_models()
+        self._on_upscale_preset_change()
         self._on_quality_change()
         self._on_preset_change()
         self._sync_sizing_mode()
@@ -191,6 +227,8 @@ class BatchResizeUI(tk.Tk):
         self._install_profile_traces()
         for error in self._profile_errors:
             self._log_line(error)
+        self._initializing = False
+        self._update_enhance_hint()
         self.after(100, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -312,6 +350,41 @@ class BatchResizeUI(tk.Tk):
                 self.linear_light_var.set(bool(getattr(profile, "linear_light", False)))
             if hasattr(self, "strip_personal_var"):
                 self.strip_personal_var.set(bool(getattr(profile, "strip_personal_data", False)))
+            if hasattr(self, "enhance_preset_var") and getattr(profile, "enhancements", None):
+                enh = profile.enhancements
+                preset = enh.get("preset", "off") if isinstance(enh, dict) else "off"
+                self.enhance_preset_var.set(preset)
+                if hasattr(self, "view") and hasattr(self.view, "enhance_preset_combo"):
+                    self.view.enhance_preset_combo.set(preset)
+                if isinstance(enh, dict):
+                    cd = enh.get("chroma_denoise", {})
+                    if isinstance(cd, dict):
+                        if cd.get("enabled"):
+                            r = cd.get("radius", 1.8)
+                            self.chroma_denoise_var.set("weak" if r <= 1.4 else "standard" if r <= 2.2 else "strong")
+                        else:
+                            self.chroma_denoise_var.set("off")
+                    cl = enh.get("clarity", {})
+                    if isinstance(cl, dict):
+                        if cl.get("enabled"):
+                            a_amt = cl.get("amount", 0.28)
+                            self.clarity_var.set("weak" if a_amt <= 0.20 else "standard" if a_amt <= 0.30 else "strong")
+                        else:
+                            self.clarity_var.set("off")
+                    vb = enh.get("vibrance", {})
+                    if isinstance(vb, dict) and vb.get("enabled"):
+                        amt = round(vb.get("amount", 0.0) * 100)
+                        self.vibrance_var.set(str(amt))
+                        if hasattr(self, "vibrance_scale"):
+                            self.vibrance_scale.set(amt)
+                        if hasattr(self, "view") and hasattr(self.view, "vibrance_metric_label"):
+                            sign = "+" if amt > 0 else ""
+                            self.view.vibrance_metric_label.configure(text=f"{sign}{amt}%")
+                    al = enh.get("auto_levels", {})
+                    if isinstance(al, dict):
+                        self.auto_levels_var.set(bool(al.get("enabled", False)))
+                    self.dither_var.set(bool(enh.get("dither", True)))
+                self._update_enhance_hint()
         finally:
             self._applying_profile = False
         self._active_profile_id = profile.id
@@ -361,6 +434,7 @@ class BatchResizeUI(tk.Tk):
             "keep_icc": self.icc_var.get(),
             "crop_position": raw_anchor or "center",
             "sharpen": raw_sharpen if raw_sharpen in ("weak", "standard") else "off",
+            "enhancements": self._enhancements_from_ui(),
             "color_policy": "web_srgb" if (hasattr(self, "web_srgb_var") and self.web_srgb_var.get()) else "preserve_rgb",
             "linear_light": self.linear_light_var.get() if hasattr(self, "linear_light_var") else False,
             "strip_personal": self.strip_personal_var.get() if hasattr(self, "strip_personal_var") else False,
@@ -377,6 +451,7 @@ class BatchResizeUI(tk.Tk):
             keep_exif=values["keep_exif"], keep_icc=values["keep_icc"],
             crop_position=values["crop_position"],
             sharpen=values["sharpen"],
+            enhancements=values.get("enhancements"),
             color_policy=values["color_policy"],
             linear_light=values["linear_light"],
             strip_personal=values["strip_personal"],
@@ -393,6 +468,7 @@ class BatchResizeUI(tk.Tk):
             keep_icc=source.keep_icc,
             crop_position=getattr(source, "crop_position", "center"),
             sharpen=getattr(source, "sharpen", None),
+            enhancements=getattr(source, "enhancements", None),
             color_policy=getattr(source, "color_policy", "preserve_rgb"),
             linear_light=getattr(source, "linear_light", False),
             strip_personal=getattr(source, "strip_personal_data", False),
@@ -576,7 +652,9 @@ class BatchResizeUI(tk.Tk):
                     self.fallback_var, self.huffman_var, self.sharpen_preset_var,
                     self.linear_light_var, self.web_srgb_var, self.crop_anchor_var,
                     self.max_file_size_var, self.min_quality_var,
-                    self.allow_downscale_var):
+                    self.allow_downscale_var, self.enhance_preset_var,
+                    self.chroma_denoise_var, self.clarity_var, self.vibrance_var,
+                    self.auto_levels_var, self.dither_var):
             var.trace_add("write", self._schedule_preview)
 
     def _on_input_path_change(self, *_args) -> None:
@@ -603,9 +681,10 @@ class BatchResizeUI(tk.Tk):
                 pass
         try:
             from .pipeline import discover
-            files = discover(source, exclude=Path(self.output_var.get()).resolve(),
-                             limit=1)
-        except (OSError, ValueError):
+            out_raw = self.output_var.get().strip()
+            exclude_path = Path(out_raw).resolve() if out_raw else None
+            files = discover(source, exclude=exclude_path, limit=1, on_error=lambda _p, _e: None)
+        except (OSError, ValueError, RuntimeError):
             return
         if files and self.preview_source_var.get().strip() != str(files[0]):
             self.preview_source_var.set(str(files[0]))
@@ -622,6 +701,12 @@ class BatchResizeUI(tk.Tk):
             self._large_preview = None
         from .large_preview import LargePreviewWindow
         self._large_preview = LargePreviewWindow(self, PROJECT_DIR)
+        try:
+            # A preview window opened while a non-default theme is active must
+            # start with that theme's colors instead of the light defaults.
+            self._large_preview.apply_palette(self.view.palette)
+        except tk.TclError:
+            pass
 
     def _choose_preview_file(self) -> None:
         initial = self.preview_source_var.get().strip()
@@ -719,6 +804,7 @@ class BatchResizeUI(tk.Tk):
             "mode": self.mode_var.get(),
             "crop_anchor": self.crop_anchor_var.get().split(" ")[0].strip(),
             "sharpen": self.sharpen_preset_var.get().split(" ")[0].strip(),
+            "enhancements": self._enhancements_from_ui(),
             "linear_light": bool(self.linear_light_var.get()),
             "web_srgb": bool(self.web_srgb_var.get()),
             "color_policy": "web_srgb" if self.web_srgb_var.get() else "preserve_rgb",
@@ -855,6 +941,10 @@ class BatchResizeUI(tk.Tk):
         self.sizing_var.trace_add("write", lambda *_: self._sync_sizing_mode())
         self.mode_var.trace_add("write", lambda *_: self._sync_fit_mode())
         self.max_file_size_var.trace_add("write", lambda *_: self._sync_size_limit_mode())
+        self.min_quality_var.trace_add("write", lambda *_: self._sync_size_limit_mode())
+        self.allow_downscale_var.trace_add("write", lambda *_: self._sync_size_limit_mode())
+        self.quality_var.trace_add("write", lambda *_: self._sync_size_limit_mode())
+        self.jpeg_quality_var.trace_add("write", lambda *_: self._sync_size_limit_mode())
         self.skip_existing_var.trace_add("write", self._on_legacy_write_var_changed)
         self.overwrite_var.trace_add("write", self._on_legacy_write_var_changed)
 
@@ -964,17 +1054,32 @@ class BatchResizeUI(tk.Tk):
             if hasattr(self.view, "min_quality_hint"):
                 try:
                     if has_limit:
-                        hint = "\u041f\u043e\u0434\u0431\u043e\u0440 \u0440\u0430\u0437\u043c\u0435\u0440\u0430 \u0444\u0430\u0439\u043b\u0430 \u0432\u044b\u043f\u043e\u043b\u043d\u044f\u0435\u0442\u0441\u044f \u043d\u0430 CPU. \u0423\u043a\u0430\u0437\u044b\u0432\u0430\u0439\u0442\u0435 \u0435\u0434\u0438\u043d\u0438\u0446\u044b: \u043d\u0430\u043f\u0440\u0438\u043c\u0435\u0440 800KB \u0438\u043b\u0438 1.5MB."
-                        color = "#2563EB"
-                        if raw.isdigit():
+                        from .size_limit import parse_size_bytes, format_size
+                        if raw.isdigit() and int(raw) < 1024:
                             val = int(raw)
-                            if val < 1024:
-                                hint = f"\u0412\u043d\u0438\u043c\u0430\u043d\u0438\u0435: '{val}' \u043e\u0437\u043d\u0430\u0447\u0430\u0435\u0442 {val} \u0431\u0430\u0439\u0442 (\u043c\u0435\u043d\u0435\u0435 1 \u041a\u0411)! \u0412\u043e\u0437\u043c\u043e\u0436\u043d\u043e, \u0432\u044b \u0438\u043c\u0435\u043b\u0438 \u0432 \u0432\u0438\u0434\u0443 '{val}KB'?"
+                            hint = f"Внимание: '{val}' означает {val} байт (менее 1 КБ)! Укажите единицы: '{val}KB' или '{val}КБ'."
+                            color = "#DC2626"
+                        else:
+                            try:
+                                total_bytes = parse_size_bytes(raw)
+                                min_q = self.min_quality_var.get().strip() or "30"
+                                is_src = self.quality_var.get() == "source"
+                                base_q = "исходного качества" if is_src else f"q={self.jpeg_quality_var.get()}"
+                                if self.allow_downscale_var.get():
+                                    hint = (f"Цель: {format_size(total_bytes)}. Подбор качества от {base_q} до {min_q}. "
+                                            f"Если не поместится — разрешение будет уменьшено.")
+                                    color = "#047857"
+                                else:
+                                    hint = (f"Цель: {format_size(total_bytes)}. Подбор качества от {base_q} до {min_q}. "
+                                            f"Совет: включите уменьшение разрешения, если фото не поместится.")
+                                    color = "#2563EB"
+                            except Exception:
+                                hint = f"Некорректный размер: '{raw}'. Укажите единицы: например 800KB, 800КБ, 1.5MB или 500KiB."
                                 color = "#DC2626"
                         self.view.min_quality_hint.configure(text=hint, foreground=color)
                     else:
                         self.view.min_quality_hint.configure(
-                            text="\u041f\u043e\u0440\u043e\u0433 \u043a\u0430\u0447\u0435\u0441\u0442\u0432\u0430 \u043d\u0435 \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0435\u0442\u0441\u044f \u0431\u0435\u0437 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f \u0440\u0430\u0437\u043c\u0435\u0440\u0430 \u0444\u0430\u0439\u043b\u0430.",
+                            text="Порог качества не используется без ограничения размера файла.",
                             foreground="#64748B"
                         )
                 except Exception:
@@ -1010,6 +1115,110 @@ class BatchResizeUI(tk.Tk):
                     self.view.quality_metric_label.configure(text=str(value))
                 if hasattr(self, '_sync_quality_mode'): self._sync_quality_mode()
                 return
+
+    def _enhancements_from_ui(self) -> dict:
+        preset = self.enhance_preset_var.get().split(" ")[0].strip()
+        cd = self.chroma_denoise_var.get().split(" ")[0].strip()
+        cl = self.clarity_var.get().split(" ")[0].strip()
+        try:
+            vb_val = float(self.vibrance_var.get()) / 100.0
+        except (ValueError, TypeError):
+            vb_val = 0.0
+        return {
+            "preset": preset if preset in ("portrait", "landscape", "product", "web_punchy") else None,
+            "dither": bool(self.dither_var.get()),
+            "chroma_denoise_preset": cd if cd in ("off", "weak", "standard", "strong") else None,
+            "clarity_preset": cl if cl in ("off", "weak", "standard", "strong") else None,
+            "vibrance_amount": vb_val,
+            "auto_levels": bool(self.auto_levels_var.get()),
+        }
+
+    def _on_enhance_preset_change(self, _event=None) -> None:
+        from .enhancements import ENHANCE_PRESETS
+        name = self.enhance_preset_var.get().split(" ")[0].strip()
+        self._updating_enhance_preset = True
+        try:
+            if name in ENHANCE_PRESETS:
+                p = ENHANCE_PRESETS[name]
+                cd = p["chroma_denoise"]
+                if not cd["enabled"] or cd["radius"] <= 0.0:
+                    self.chroma_denoise_var.set("off")
+                elif cd["radius"] <= 1.4:
+                    self.chroma_denoise_var.set("weak")
+                elif cd["radius"] <= 2.2:
+                    self.chroma_denoise_var.set("standard")
+                else:
+                    self.chroma_denoise_var.set("strong")
+
+                cl = p["clarity"]
+                if not cl["enabled"] or cl["amount"] <= 0.0:
+                    self.clarity_var.set("off")
+                elif cl["amount"] <= 0.20:
+                    self.clarity_var.set("weak")
+                elif cl["amount"] <= 0.30:
+                    self.clarity_var.set("standard")
+                else:
+                    self.clarity_var.set("strong")
+
+                vb = p["vibrance"]
+                amt = round(vb["amount"] * 100) if vb["enabled"] else 0
+                self.vibrance_var.set(str(amt))
+                if hasattr(self, "vibrance_scale"):
+                    self.vibrance_scale.set(amt)
+                if hasattr(self, "view") and hasattr(self.view, "vibrance_metric_label"):
+                    sign = "+" if amt > 0 else ""
+                    self.view.vibrance_metric_label.configure(text=f"{sign}{amt}%")
+
+                al = p["auto_levels"]
+                self.auto_levels_var.set(bool(al["enabled"]))
+
+                if name in ("portrait", "web_punchy"):
+                    self.sharpen_preset_var.set("weak")
+                    if hasattr(self, "sharpen_combo"):
+                        self.sharpen_combo.set("weak")
+                elif name in ("landscape", "product"):
+                    self.sharpen_preset_var.set("standard")
+                    if hasattr(self, "sharpen_combo"):
+                        self.sharpen_combo.set("standard")
+                elif name == "off":
+                    self.sharpen_preset_var.set("off")
+                    if hasattr(self, "sharpen_combo"):
+                        self.sharpen_combo.set("off")
+        finally:
+            self._updating_enhance_preset = False
+        self._update_enhance_hint()
+
+    def _on_enhance_detail_change(self, *_args) -> None:
+        if self._updating_enhance_preset or getattr(self, "_applying_profile", False) or getattr(self, "_initializing", False):
+            return
+        preset = self.enhance_preset_var.get().split(" ")[0].strip()
+        if preset != "custom":
+            self.enhance_preset_var.set("custom")
+            if hasattr(self, "enhance_preset_combo"):
+                self.enhance_preset_combo.set("custom")
+        self._update_enhance_hint()
+
+    def _on_vibrance_scale(self, val) -> None:
+        val_int = int(round(float(val)))
+        self.vibrance_var.set(str(val_int))
+        if hasattr(self, "view") and hasattr(self.view, "vibrance_metric_label"):
+            sign = "+" if val_int > 0 else ""
+            self.view.vibrance_metric_label.configure(text=f"{sign}{val_int}%")
+        self._on_enhance_detail_change()
+
+    def _update_enhance_hint(self) -> None:
+        if not hasattr(self, "view") or not hasattr(self.view, "enhance_preset_hint"):
+            return
+        preset = self.enhance_preset_var.get().split(" ")[0].strip()
+        hints = {
+            "off": "Фильтры выключены — стандартная обработка без коррекции цвета и микроконтраста.",
+            "portrait": "Портрет — мягкое сглаживание цветного шума кожи, деликатный микроконтраст (+15%) и естественный цвет (+12%).",
+            "landscape": "Пейзаж — выразительный микроконтраст (+35%), насыщенность (+25%) и автоуровни диапазона.",
+            "product": "Предметка — акцент на фактуре и резкости материалов (+20%), автоуровни без искажения цвета.",
+            "web_punchy": "Web-сочность — сбалансированный микроконтраст (+22%) и сочность (+18%) для публикации в сети.",
+            "custom": "Пользовательская конфигурация активных фильтров.",
+        }
+        self.view.enhance_preset_hint.configure(text=hints.get(preset, hints["custom"]))
 
     def _sync_quality_mode(self) -> None:
         """The quality slider is meaningless in the "same as source" mode."""
@@ -1115,24 +1324,37 @@ class BatchResizeUI(tk.Tk):
 
     def _count_files(self):
         src = Path(self.input_var.get())
-        dst = Path(self.output_var.get()).resolve()
+        out_raw = self.output_var.get().strip()
+        try:
+            dst = Path(out_raw).resolve() if out_raw else None
+        except (OSError, RuntimeError):
+            dst = None
         if not src.is_dir():
             self.recursive_note.set("\u041f\u0430\u043f\u043a\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430")
             return
         self.recursive_note.set("\u041f\u043e\u0434\u0441\u0447\u0451\u0442 \u0438\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439\u2026")
         def count():
-            n = 0
             errors = []
-            for base, dirs, files in os.walk(src, followlinks=False, onerror=errors.append):
-                dirs[:] = [d for d in dirs if (Path(base) / d).resolve() != dst
-                    and not (Path(base) / d).is_symlink()
-                    and not getattr(Path(base) / d, "is_junction", lambda: False)()]
-                n += sum(Path(f).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"} for f in files)
-            self._events.put(("count", f"\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439: {n} \xb7 \u041e\u0448\u0438\u0431\u043e\u043a \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {len(errors)}"))
+            def on_scan_error(path, exc):
+                errors.append((str(path), str(exc)))
+            try:
+                from .pipeline import discover
+                files = discover(src, exclude=dst, on_error=on_scan_error)
+                n = len(files)
+                self._events.put(("count", f"\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439: {n} \xb7 \u041e\u0448\u0438\u0431\u043e\u043a \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {len(errors)}"))
+            except Exception as exc:
+                self._events.put(("count", f"\u041e\u0448\u0438\u0431\u043a\u0430 \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {exc}"))
         threading.Thread(target=count, daemon=True).start()
 
     def _open_output(self) -> None:
         path = Path(self.output_var.get()).expanduser()
+        src = Path(self.input_var.get()).expanduser()
+        try:
+            nested = path / src.resolve().name
+        except (OSError, RuntimeError):
+            nested = path / src.name
+        if nested.is_dir():
+            path = nested
         if not path.is_dir():
             messagebox.showinfo("imageresizer", "\u041f\u0430\u043f\u043a\u0430 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u043e\u0432 \u0435\u0449\u0451 \u043d\u0435 \u0441\u043e\u0437\u0434\u0430\u043d\u0430. \u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u043e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0443.")
             return
@@ -1145,6 +1367,204 @@ class BatchResizeUI(tk.Tk):
                 subprocess.Popen(["xdg-open", str(path)])
         except OSError as exc:
             messagebox.showerror("imageresizer", f"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u0430\u043f\u043a\u0443: {exc}")
+
+    # -- neural upscaling ----------------------------------------------------
+    def _upscale_model(self):
+        from . import upscale as up
+        return up.model_by_label(self.up_model_var.get())
+
+    def _upscale_label_for(self, model_id: str) -> str:
+        from . import upscale as up
+        for m, text in zip(up.MODEL_CATALOG, up.model_labels()):
+            if m.id == model_id:
+                return text
+        return up.model_labels()[0]
+
+    def _upscale_refresh_models(self):
+        from . import upscale as up
+        if not hasattr(self, "up_model_combo"):
+            return
+        current = self._upscale_model().id
+        labels = up.model_labels()
+        self.up_model_combo.configure(values=labels)
+        for m, text in zip(up.MODEL_CATALOG, labels):
+            if m.id == current:
+                self.up_model_var.set(text)
+                break
+        self._on_upscale_model_selected()
+
+    def _on_upscale_model_selected(self, _event=None):
+        from . import upscale as up
+        model = self._upscale_model()
+        installed = up.is_installed(model)
+        status = "установлена" if installed else "не скачана — нажмите «Скачать»"
+        self.up_model_info_var.set(
+            f"{model.title} · {model.scale}× · {model.size_mb:.1f} MiB · {status}\n{model.description}")
+        self.up_status_var.set(
+            f"Модель: {model.title} ({model.scale}×)" if installed else
+            f"Модель «{model.title}» не установлена — нажмите «Скачать»")
+
+    def _on_upscale_preset_change(self, _event=None):
+        from . import upscale as up
+        title = self.up_preset_var.get()
+        preset = next((p for p in up.PRESETS.values() if p["title"] == title), None)
+        if preset is None:
+            return
+        self.up_model_var.set(self._upscale_label_for(preset["model"]))
+        self.up_device_var.set(preset.get("device", "auto"))
+        self.up_tile_var.set(str(preset.get("tile", 0)))
+        self.up_overlap_var.set(str(preset.get("overlap", 16)))
+        self.up_threads_var.set(str(preset.get("threads", 0)))
+        self.up_format_var.set(preset.get("format", "png"))
+        self.up_jpeg_quality_var.set(str(preset.get("jpeg_quality", 92)))
+        self.up_alpha_var.set(preset.get("alpha", "lanczos"))
+        self.up_sharpen_var.set(preset.get("sharpen", "off"))
+        self._on_upscale_model_selected()
+
+    def _upscale_validate(self) -> tuple[int, int, int, int, int, int] | None:
+        try:
+            tile = int(self.up_tile_var.get().strip() or "0")
+            overlap = int(self.up_overlap_var.get().strip() or "16")
+            threads = int(self.up_threads_var.get().strip() or "0")
+            quality = int(self.up_jpeg_quality_var.get().strip() or "92")
+            max_side = int(self.up_max_side_var.get().strip() or "0")
+            limit = int(self.up_limit_var.get().strip() or "0")
+        except ValueError:
+            messagebox.showerror("Upscale", "Числовые поля (плитка, перекрытие, потоки, качество, сторона, лимит) должны содержать числа.")
+            return None
+        if not 0 <= threads <= 64:
+            messagebox.showerror("Upscale", "Потоки обработки: 0 (авто) или от 1 до 64.")
+            return None
+        if tile < 0 or tile > 4096:
+            messagebox.showerror("Upscale", "Размер плитки: 0 (авто) или от 64 до 4096 px.")
+            return None
+        if not 0 <= overlap <= 256:
+            messagebox.showerror("Upscale", "Перекрытие плиток: от 0 до 256 px.")
+            return None
+        if not 1 <= quality <= 100:
+            messagebox.showerror("Upscale", "Качество JPEG: от 1 до 100.")
+            return None
+        if max_side < 0 or limit < 0:
+            messagebox.showerror("Upscale", "Ограничение стороны и лимит файлов не могут быть отрицательными.")
+            return None
+        return tile, overlap, quality, max_side, limit, threads
+
+    def _upscale_common_args(self, tile: int, overlap: int, quality: int, max_side: int,
+                             threads: int = 0) -> list[str]:
+        model = self._upscale_model()
+        args = [
+            "--upscale-model", model.id,
+            "--upscale-device", self.up_device_var.get() or "auto",
+            "--upscale-tile", str(tile),
+            "--upscale-overlap", str(overlap),
+            "--upscale-threads", str(threads),
+            "--upscale-format", self.up_format_var.get() or "png",
+            "--upscale-jpeg-quality", str(quality),
+            "--upscale-suffix", self.up_suffix_var.get(),
+            "--upscale-alpha", self.up_alpha_var.get() or "lanczos",
+            "--upscale-sharpen", self.up_sharpen_var.get() or "off",
+        ]
+        if max_side > 0:
+            args += ["--upscale-max-side", str(max_side)]
+        return args
+
+    def _upscale_require_model(self) -> bool:
+        from . import upscale as up
+        model = self._upscale_model()
+        if up.is_installed(model):
+            return True
+        if messagebox.askyesno("Upscale", f"Модель «{model.title}» не скачана.\nСкачать её сейчас?"):
+            self._upscale_download()
+        return False
+
+    def _upscale_download(self):
+        if self._is_running():
+            return
+        model = self._upscale_model()
+        args = self._base_command() + ["--upscale-download-model", model.id]
+        self._last_warnings = []
+        self._log_line("=" * 62)
+        self._log_line(" ".join(args[3:]))
+        self.up_status_var.set(f"Скачивание и конвертация модели {model.title}…")
+        if not self.view.log_visible:
+            self.view.toggle_log()
+        self._run_process(args, "upscale-download")
+
+    def _upscale_benchmark(self):
+        if self._is_running():
+            return
+        if not self._upscale_require_model():
+            return
+        values = self._upscale_validate()
+        if values is None:
+            return
+        tile, overlap, quality, max_side, _limit, threads = values
+        args = self._base_command() + [
+            "--upscale-benchmark",
+            "-i", str(self.up_input_var.get().strip() or DEFAULT_INPUT),
+        ] + self._upscale_common_args(tile, overlap, quality, max_side, threads) + ["--upscale-benchmark-repeats", "2"]
+        self._last_warnings = []
+        self._last_bench = None
+        self._log_line("=" * 62)
+        self._log_line(" ".join(args[3:]))
+        self.progress.configure(value=0, maximum=100)
+        self.up_bench_var.set("Бенчмарк выполняется…")
+        self.up_status_var.set(f"Бенчмарк: {self._upscale_model().title}")
+        self.status_var.set("Бенчмарк апскейлера…")
+        self.view.metrics.set("Upscale: бенчмарк…")
+        if not self.view.log_visible:
+            self.view.toggle_log()
+        self._run_process(args, "upscale-bench")
+
+    def _upscale_start(self):
+        if self._is_running():
+            return
+        from . import upscale as up
+        src = Path(self.up_input_var.get().strip()).expanduser()
+        dst = Path(self.up_output_var.get().strip()).expanduser()
+        if not src.is_dir():
+            messagebox.showerror("Upscale", f"Исходная папка не найдена:\n{src}")
+            return
+        if src.resolve() == dst.resolve():
+            messagebox.showerror("Upscale", "Исходная папка и папка результатов должны отличаться.")
+            return
+        if not self._upscale_require_model():
+            return
+        values = self._upscale_validate()
+        if values is None:
+            return
+        tile, overlap, quality, max_side, limit, threads = values
+        args = self._base_command() + ["--upscale", "-i", str(src), "-o", str(dst)] + \
+            self._upscale_common_args(tile, overlap, quality, max_side, threads)
+        if limit > 0:
+            args += ["--upscale-limit", str(limit)]
+        if self.up_overwrite_var.get() or not self.up_skip_existing_var.get():
+            args.append("--upscale-overwrite")
+        self._last_warnings = []
+        self._log_line("=" * 62)
+        self._log_line(" ".join(args[3:]))
+        self.progress.configure(value=0, maximum=100)
+        self.view.metrics.set("Upscale: подготовка…")
+        self.status_var.set("Апскейл: подготовка…")
+        self.up_status_var.set(f"Апскейл: {self._upscale_model().title} ({up.MODELS_BY_ID[self._upscale_model().id].scale}×)")
+        self.stats_var.set("")
+        self.threads_var.set("")
+        if not self.view.log_visible:
+            self.view.toggle_log()
+        self._run_process(args, "upscale")
+
+    def _handle_upscale_bench(self, data: dict):
+        self._last_bench = data
+        inp = data.get("input") or [0, 0]
+        out = data.get("output") or [0, 0]
+        avg = float(data.get("avg_ms") or 0.0)
+        load = float(data.get("load_ms") or 0.0)
+        first = float(data.get("first_ms") or 0.0)
+        self.up_bench_var.set(
+            f"Бенчмарк: {data.get('title', '')} ({data.get('scale')}×) · {data.get('provider')} · плитка {data.get('tile')} · перекрытие {data.get('overlap')}\n"
+            f"{inp[0]}×{inp[1]} → {out[0]}×{out[1]} · загрузка {load:.0f} мс · первый проход {first:.0f} мс · среднее {avg:.0f} мс · {float(data.get('mpx_s') or 0):.2f} Мп/с\n"
+            f"Образец: {data.get('sample', '')}")
+        self.up_status_var.set(f"Бенчмарк готов: {avg:.0f} мс на {inp[0]}×{inp[1]} ({float(data.get('mpx_s') or 0):.2f} Мп/с, {data.get('provider')})")
 
     # -- process control -----------------------------------------------------
     def _base_command(self) -> list[str]:
@@ -1246,6 +1666,31 @@ class BatchResizeUI(tk.Tk):
         raw_sharpen = self.sharpen_preset_var.get().split(" ")[0].strip()
         if raw_sharpen in ("weak", "standard"):
             args += ["--sharpen", raw_sharpen]
+        preset = self.enhance_preset_var.get().split(" ")[0].strip()
+        if preset in ("portrait", "landscape", "product", "web_punchy"):
+            args += ["--enhance-preset", preset]
+        cd = self.chroma_denoise_var.get().split(" ")[0].strip()
+        if cd in ("weak", "standard", "strong"):
+            args += ["--chroma-denoise", cd]
+        elif cd == "off" and preset not in ("off", "custom", ""):
+            args += ["--chroma-denoise", "off"]
+        cl = self.clarity_var.get().split(" ")[0].strip()
+        if cl in ("weak", "standard", "strong"):
+            args += ["--clarity", cl]
+        elif cl == "off" and preset not in ("off", "custom", ""):
+            args += ["--clarity", "off"]
+        try:
+            vb_val = float(self.vibrance_var.get()) / 100.0
+        except (ValueError, TypeError):
+            vb_val = 0.0
+        if abs(vb_val) > 0.001:
+            args += ["--vibrance", f"{vb_val:.2f}"]
+        if self.auto_levels_var.get():
+            args.append("--auto-levels")
+        elif not self.auto_levels_var.get() and preset in ("landscape", "product"):
+            args.append("--no-auto-levels")
+        if not self.dither_var.get():
+            args.append("--no-dither")
         if self.allow_downscale_var.get():
             args.append("--allow-downscale-on-size-limit")
         if self.strip_personal_var.get():
@@ -1339,6 +1784,7 @@ class BatchResizeUI(tk.Tk):
         if args is None:
             return
 
+        self._last_warnings = []
         self._log_line("=" * 62)
         self._log_line(" ".join(args[3:]))
         self.progress.configure(value=0, maximum=100)
@@ -1362,6 +1808,7 @@ class BatchResizeUI(tk.Tk):
             self._cancel_dir = tempfile.TemporaryDirectory(prefix="batchresize-cancel-")
             self._cancel_file = Path(self._cancel_dir.name) / "cancel"
             env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                       PYTHONWARNINGS="ignore:CUDA path could not be detected",
                        BATCHRESIZE_CANCEL_FILE=str(self._cancel_file))
             self._proc = subprocess.Popen(
                 args, cwd=str(PROJECT_DIR), env=env,
@@ -1379,8 +1826,13 @@ class BatchResizeUI(tk.Tk):
         self.view.status_label.configure(foreground="#2361D1")
         if mode == "checking":
             self.view.metrics.set("\u0414\u0438\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 \u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e\u0433\u043e \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f\u2026")
-        self.status_var.set("\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f\u2026" if mode == "checking"
-                            else "\u041e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0430\u2026")
+        mode_text = {
+            "checking": "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f\u2026",
+            "upscale": "\u0410\u043f\u0441\u043a\u0435\u0439\u043b\u2026",
+            "upscale-bench": "\u0411\u0435\u043d\u0447\u043c\u0430\u0440\u043a \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u0435\u0440\u0430\u2026",
+            "upscale-download": "\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u043c\u043e\u0434\u0435\u043b\u0438\u2026",
+        }
+        self.status_var.set(mode_text.get(mode, "\u041e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0430\u2026"))
         self._reader = threading.Thread(target=self._pump_output,
                                         args=(self._proc,), daemon=True)
         self._reader.start()
@@ -1468,32 +1920,104 @@ class BatchResizeUI(tk.Tk):
                                  f"\u043e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0430={procs}, \u0437\u0430\u043f\u0438\u0441\u044c={writers} "
                                  f"(\u0432\u0441\u0435\u0433\u043e {readers + procs + writers})")
             return
+        if ("CUDA path could not be detected" in text or
+                "cuDevicePrimaryCtxRelease failed" in text or
+                "[nvjpeg_lossless_decoder]" in text or
+                "Failed to load nvjpeg2k" in text or
+                "Failed to load nvtiff" in text):
+            return
+        if text.startswith("upscale-bench: "):
+            try:
+                data = json.loads(text[len("upscale-bench: "):])
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                self._handle_upscale_bench(data)
+            return
+        if text.startswith("warnings: "):
+            self._last_warnings.append(text[10:].strip())
         self._log_line(text)
 
     def _handle_exit(self, code: int) -> None:
         elapsed = time.perf_counter() - self._start_time
         if self._mode == "checking":
-            self.status_var.set("\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0430" if code == 0 else
-                                f"\u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f (\u043a\u043e\u0434 {code})")
+            self.status_var.set("Проверка окружения завершена" if code == 0 else
+                                f"Ошибка проверки окружения (код {code})")
+        elif self._mode == "upscale-bench":
+            if self._stopping:
+                self.up_status_var.set("Бенчмарк остановлен")
+                self.status_var.set(f"Бенчмарк остановлен через {elapsed:.1f} с")
+            elif code == 0:
+                if self._last_bench is None:
+                    self.up_bench_var.set("Бенчмарк завершён без результата — подробности в журнале")
+                self.status_var.set(f"Бенчмарк завершён за {elapsed:.1f} с")
+                self.progress.configure(value=self.progress["maximum"])
+            else:
+                self.up_status_var.set(f"Ошибка бенчмарка (код {code})")
+                self.status_var.set(f"Бенчмарк завершён с ошибкой (код {code})")
+        elif self._mode == "upscale-download":
+            if code == 0:
+                self.status_var.set(f"Модель установлена за {elapsed:.1f} с")
+                self.progress.configure(value=self.progress["maximum"])
+                self._upscale_refresh_models()
+            else:
+                self.up_status_var.set(f"Не удалось скачать модель (код {code})")
+                self.status_var.set(f"Загрузка модели не удалась (код {code})")
+        elif self._mode == "upscale":
+            if self._stopping:
+                self.up_status_var.set("Апскейл остановлен")
+            elif code == 0:
+                self.up_status_var.set(f"Апскейл завершён за {elapsed:.1f} с")
+            else:
+                self.up_status_var.set(f"Апскейл завершён с ошибками (код {code})")
+            if self._stopping:
+                self.status_var.set(f"Остановлено через {elapsed:.1f} с")
+            elif code == 0:
+                self.status_var.set(f"Готово за {elapsed:.1f} с")
+                self.progress.configure(value=self.progress["maximum"])
+            else:
+                self.status_var.set(f"Завершено с ошибками (код {code}) через {elapsed:.1f} с")
         elif self._stopping:
-            self.status_var.set(f"\u041e\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e \u0447\u0435\u0440\u0435\u0437 {elapsed:.1f} \u0441")
+            self.status_var.set(f"Остановлено через {elapsed:.1f} с")
         elif code == 0:
-            self.status_var.set(f"\u0413\u043e\u0442\u043e\u0432\u043e \u0437\u0430 {elapsed:.1f} \u0441")
-            self.progress.configure(value=self.progress["maximum"])
+            if getattr(self, "_last_warnings", None):
+                cnt = len(self._last_warnings)
+                self.status_var.set(f"Готово с замечаниями ({cnt} прев. лимита) за {elapsed:.1f} с")
+                self.progress.configure(value=self.progress["maximum"])
+            else:
+                self.status_var.set(f"Готово за {elapsed:.1f} с")
+                self.progress.configure(value=self.progress["maximum"])
         else:
-            self.status_var.set(f"\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u043e \u0441 \u043e\u0448\u0438\u0431\u043a\u0430\u043c\u0438 (\u043a\u043e\u0434 {code}) "
-                                f"\u0447\u0435\u0440\u0435\u0437 {elapsed:.1f} \u0441")
+            self.status_var.set(f"Завершено с ошибками (код {code}) "
+                                f"через {elapsed:.1f} с")
         self._proc = None
-        self.view.status_label.configure(foreground=("#A52C25" if code != 0 and not self._stopping
-            else "#596981" if self._stopping else "#216040"))
+        self.view.status_label.configure(foreground=(
+            "#A52C25" if code != 0 and not self._stopping
+            else "#596981" if self._stopping
+            else "#D97706" if (code == 0 and getattr(self, "_last_warnings", None))
+            else "#216040"))
         if self._mode == "checking":
-            self.view.metrics.set("\u041e\u0442\u0447\u0451\u0442 \u043e\u0431 \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u0438 \u2014 \u0432 \u0436\u0443\u0440\u043d\u0430\u043b\u0435")
+            self.view.metrics.set("Отчёт об окружении — в журнале")
+        elif self._mode == "upscale-bench":
+            data = self._last_bench or {}
+            self.view.metrics.set(
+                f"Бенчмарк: {data.get('avg_ms', 0)} мс · {data.get('mpx_s', 0)} Мп/с · {data.get('provider', '')}"
+                if data else "Бенчмарк: см. журнал")
+        elif self._mode == "upscale-download":
+            self.view.metrics.set("Модель готова к использованию" if code == 0 else "Ошибка загрузки — см. журнал")
+        elif self._mode == "upscale":
+            self.view.metrics.set(self.stats_var.get() or ("Апскейл завершён" if code == 0 else "Ошибка апскейла — см. журнал"))
         elif self._stopping:
-            self.view.metrics.set("\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u044b \u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d\u043d\u044b\u0435 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u044b")
+            self.view.metrics.set("Сохранены завершённые результаты")
         elif code != 0:
-            self.view.metrics.set("\u041f\u043e\u0434\u0440\u043e\u0431\u043d\u043e\u0441\u0442\u0438 \u043e\u0448\u0438\u0431\u043a\u0438 \u2014 \u0432 \u0436\u0443\u0440\u043d\u0430\u043b\u0435")
+            self.view.metrics.set("Подробности ошибки — в журнале")
+        elif getattr(self, "_last_warnings", None):
+            cnt = len(self._last_warnings)
+            self.view.metrics.set(f"{self.stats_var.get()}  ·  {cnt} фото превысили лимит (включите уменьшение разрешения)")
+            if not self.view.log_visible:
+                self.view.toggle_log()
         else:
-            self.view.metrics.set(self.stats_var.get() or "\u041e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0430 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0430")
+            self.view.metrics.set(self.stats_var.get() or "Обработка завершена")
         self.view.set_running(False)
         if code != 0 and not self._stopping and not self.view.log_visible:
             self.view.toggle_log()

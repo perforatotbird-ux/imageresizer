@@ -32,7 +32,7 @@ class TestFiltersAndSharpenPipeline:
         rep = p.run()
         assert rep["complete"]
         assert rep["filter"] == "mitchell"
-        dest = out / "photo.jpg"
+        dest = out / src.name / "photo.jpg"
         assert dest.exists()
         with Image.open(dest) as im:
             assert im.size == (32, 24)
@@ -45,7 +45,7 @@ class TestFiltersAndSharpenPipeline:
         rep = p.run()
         assert rep["complete"]
         assert rep["filter"] == "area"
-        dest = out / "photo.jpg"
+        dest = out / src.name / "photo.jpg"
         assert dest.exists()
 
     def test_pipeline_with_nearest_filter(self, tmp_path):
@@ -56,7 +56,7 @@ class TestFiltersAndSharpenPipeline:
         rep = p.run()
         assert rep["complete"]
         assert rep["filter"] == "nearest"
-        dest = out / "photo.jpg"
+        dest = out / src.name / "photo.jpg"
         assert dest.exists()
 
     def test_pipeline_with_sharpen_standard(self, tmp_path):
@@ -68,7 +68,7 @@ class TestFiltersAndSharpenPipeline:
         assert rep["complete"]
         assert rep["sharpen"]["enabled"] is True
         assert rep["sharpen"]["preset"] == "standard"
-        dest = out / "photo.jpg"
+        dest = out / src.name / "photo.jpg"
         assert dest.exists()
 
     def test_sharpen_change_invalidates_resume(self, tmp_path):

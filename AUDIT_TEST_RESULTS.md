@@ -5,6 +5,11 @@ Independent audit of `batchresize / imageresizer` at commit
 All results below were produced during this audit session. Nothing in the
 project source tree, tests, configuration or user data was modified.
 
+> **Historical snapshot (audit time, `b4fc6b6`).** Post-audit statuses:
+> AUD-001, AUD-002, AUD-006, AUD-007, AUD-008, AUD-009 — **FIXED**;
+> AUD-003 — **RETRACTED** (false positive); AUD-004, AUD-005 — open,
+> environment only. See `AUDIT_FINDINGS.json` and `AUDIT_REPORT_CURRENT.md`.
+
 ---
 
 ## 1. Recorded initial state
@@ -164,7 +169,7 @@ Sizing modes on a 1400×1000 source: `percent 25` → 350×250,
 The 4-block checkerboard used initially could not distinguish filters; the
 1-pixel checkerboard was used for the final measurement.
 
-### 3.7 Stale output lock — FAIL (AUD-002)
+### 3.7 Stale output lock — FAIL at audit time (AUD-002, since FIXED)
 
 ```
 $ echo 1234 > out/.batchresize.lock
@@ -235,9 +240,9 @@ application behaviour, not of an enforced OS-level cap; no such cap exists
 
 | Direction | Verdict |
 |---|---|
-| A. Correctness | 1 P2 confirmed (Mitchell constant), 1 P1 confirmed (route telemetry), 1 P2 probable (skip-existing silent no-op). Geometry, colour, metadata, size-limit, profile/variant and resume logic behave as documented in the tested scenarios. |
+| A. Correctness | At audit time: 1 P2 claimed (Mitchell constant — later RETRACTED), 1 P1 confirmed (route telemetry — later FIXED), 1 P2 probable (skip-existing silent no-op — later FIXED/documented). Geometry, colour, metadata, size-limit, profile/variant and resume logic behave as documented in the tested scenarios. |
 | B. File safety | Guards present and functioning where testable; originals protected, atomic publication, reparse-point rejection verified by injection. Link rejection itself could not be exercised (environment). Decompression-bomb protection is a soft PHP-style budget (`max_source_bytes`, `max_queued_bytes`, `max_working_bytes`), not an OS cap. |
 | C. Performance / memory | Measured honestly. GPU advantage on this Pascal card is 1.19× on synthetic 12 MP sources; decode dominates. No leaks. `--vram-budget` is a soft application-array estimate, as documented. |
 | D. GUI | Statically sound design (bounded event queue + `after()` pump, subprocess isolation, orderly close). Runtime tests blocked by missing tkinter in the venv. |
 | E. Architecture | Clean module split; shared weight builder between CPU/GPU. Two drift defects (AUD-001, AUD-007) stem from renaming/extending without updating dependants. |
-| F. Testing | 355 tests, deterministic, with 7 environment-caused failures. Notable gap: `test_mitchell_exact_values` asserts the *incorrect* kernel values, so the suite cannot catch AUD-003. |
+| F. Testing | 355 tests, deterministic, with 7 environment-caused failures. The claimed gap was retracted: `test_mitchell_exact_values` asserts the correct kernel values (`k(0)=8/9`, `k(1)=1/18`), and a DC-gain guard test was added (AUD-003). |

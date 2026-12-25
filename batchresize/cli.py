@@ -9,6 +9,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+import warnings
+
+warnings.filterwarnings("ignore", message=r".*CUDA path could not be detected.*", category=UserWarning)
 
 # Lightweight factories keep GUI/bootstrap usable without NumPy/CUDA installed.
 def CpuEngine(*args, **kwargs):
@@ -64,7 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-i", "--input", default=str(DEFAULT_INPUT),
                    help="source folder (fixed to ./input, override only if needed)")
     p.add_argument("-o", "--output", default=str(DEFAULT_OUTPUT),
-                   help="destination folder (fixed to ./output)")
+                   help="destination folder (results go to <output>/<input folder name>/)")
+    p.add_argument("--flat-output", action="store_true", default=False,
+                   help="write results directly into <output> without wrapping them "
+                        "in a folder named after the input folder")
 
     profile_group = p.add_mutually_exclusive_group()
     profile_group.add_argument("--profile", default=None, metavar="NAME_OR_ID",
@@ -168,6 +174,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sharpening blur radius/sigma in pixels")
     p.add_argument("--sharpen-threshold", type=int, default=None,
                    help="sharpening tonal difference threshold 0..255")
+    from .enhancements import ENHANCE_PRESETS
+    p.add_argument("--enhance-preset", choices=list(ENHANCE_PRESETS.keys()), default=None,
+                   help="enhancement filter preset (portrait, landscape, product, web_punchy, off)")
+    p.add_argument("--dither", dest="dither", action="store_true", default=None,
+                   help="enable TPDF dithering in linear-to-sRGB quantization")
+    p.add_argument("--no-dither", dest="dither", action="store_false",
+                   help="disable dithering")
+    p.add_argument("--chroma-denoise", default=None, choices=["off", "weak", "standard", "strong"],
+                   help="chroma denoise preset (Cb/Cr smoothing)")
+    p.add_argument("--chroma-denoise-radius", type=float, default=None,
+                   help="chroma denoise blur radius/sigma in pixels")
+    p.add_argument("--clarity", default=None, choices=["off", "weak", "standard", "strong"],
+                   help="clarity preset (midtone microcontrast)")
+    p.add_argument("--clarity-amount", type=float, default=None,
+                   help="clarity amount multiplier (-1.0 .. 2.0)")
+    p.add_argument("--vibrance", type=float, default=None,
+                   help="vibrance saturation boost (-1.0 .. 1.0) with skin tone protection")
+    p.add_argument("--auto-levels", dest="auto_levels", action="store_true", default=None,
+                   help="enable dynamic range auto-levels expansion")
+    p.add_argument("--no-auto-levels", dest="auto_levels", action="store_false",
+                   help="disable auto-levels")
+    p.add_argument("--auto-levels-clip", type=float, default=None,
+                   help="auto-levels shadow/highlight clip percentage (e.g. 0.001 = 0.1%%)")
     p.add_argument("--color-policy", choices=["preserve_rgb", "web_srgb", "preserve", "srgb"],
                    default="preserve_rgb",
                    help="color management policy ('preserve_rgb' or 'web_srgb')")
@@ -206,6 +235,50 @@ def build_parser() -> argparse.ArgumentParser:
                    help="runs per backend in benchmark mode")
     p.add_argument("--quiet", action="store_true",
                    help="no live progress line")
+    # -- neural upscaling (Real-ESRGAN via ONNX Runtime) --------------------
+    p.add_argument("--upscale", action="store_true",
+                   help="run the neural upscaler batch on --input/--output")
+    p.add_argument("--upscale-model", default=None,
+                   help="upscaler model id (see --upscale-list-models)")
+    p.add_argument("--upscale-preset", default=None,
+                   help="upscaler preset: " + ", ".join(__import__("batchresize.upscale", fromlist=["PRESETS"]).PRESETS.keys()))
+    p.add_argument("--upscale-device", choices=["auto", "gpu", "cpu"], default=None,
+                   help="inference device: auto (DirectML -> CPU), gpu or cpu")
+    p.add_argument("--upscale-tile", type=int, default=None,
+                   help="tile size in pixels (0 = model default, suited for 6 GB VRAM)")
+    p.add_argument("--upscale-overlap", type=int, default=None,
+                   help="tile overlap in pixels (default 16)")
+    p.add_argument("--upscale-threads", type=int, default=None,
+                   help="processing threads: GPU (DirectML) -> background writer threads (0/auto = 2); "
+                        "CPU -> ONNX Runtime intra-op threads (0 = all cores)")
+    p.add_argument("--upscale-format", choices=["png", "jpeg", "same"], default=None,
+                   help="output format (default png)")
+    p.add_argument("--upscale-jpeg-quality", type=int, default=None,
+                   help="JPEG quality for --upscale-format jpeg/same (default 92)")
+    p.add_argument("--upscale-suffix", default=None,
+                   help="suffix appended to output file names (default _upscaled)")
+    p.add_argument("--upscale-alpha", choices=["lanczos", "nearest"], default=None,
+                   help="how to upscale the alpha channel")
+    p.add_argument("--upscale-sharpen", choices=["off", "weak", "standard"], default=None,
+                   help="optional Unsharp Mask after upscaling")
+    p.add_argument("--upscale-max-side", type=int, default=None,
+                   help="downscale the result so its longest side fits this value (0 = off)")
+    p.add_argument("--upscale-limit", type=int, default=None,
+                   help="process at most N images")
+    p.add_argument("--upscale-overwrite", action="store_true", default=None,
+                   help="overwrite existing upscaled files")
+    p.add_argument("--upscale-benchmark", action="store_true",
+                   help="benchmark the selected upscaler model/settings and exit")
+    p.add_argument("--upscale-benchmark-repeats", type=int, default=2,
+                   help="timed passes in upscaler benchmark mode")
+    p.add_argument("--upscale-benchmark-sample", default=None,
+                   help="image used for the upscaler benchmark (default: first input image)")
+    p.add_argument("--upscale-list-models", action="store_true",
+                   help="list upscaler models and whether they are installed")
+    p.add_argument("--upscale-download-model", default=None, metavar="ID",
+                   help="download official weights and convert the model to ONNX")
+    p.add_argument("--upscale-download-all", action="store_true",
+                   help="download and convert every model in the catalogue")
     p.add_argument("--gui", action="store_true",
                    help="open the desktop UI")
     p.add_argument("--doctor", action="store_true",
@@ -408,6 +481,26 @@ def _make_options(args, src: Path, dst: Path, profile: Profile | None = None,
     else:
         sharpen_cfg = profile_sharpen
 
+    if not has_sharpen_args and getattr(args, "enhance_preset", None):
+        if args.enhance_preset in ("portrait", "web_punchy"):
+            sharpen_cfg = SharpenConfig.from_preset("weak")
+        elif args.enhance_preset in ("landscape", "product"):
+            sharpen_cfg = SharpenConfig.from_preset("standard")
+
+    from .enhancements import parse_enhancements
+    dither_opt = True if getattr(args, "dither", None) is None else bool(args.dither)
+    enhance_cfg = parse_enhancements(
+        preset=getattr(args, "enhance_preset", None),
+        dither=dither_opt,
+        chroma_denoise_preset=getattr(args, "chroma_denoise", None),
+        chroma_denoise_radius=getattr(args, "chroma_denoise_radius", None),
+        clarity_preset=getattr(args, "clarity", None),
+        clarity_amount=getattr(args, "clarity_amount", None),
+        vibrance_amount=getattr(args, "vibrance", None),
+        auto_levels=getattr(args, "auto_levels", None),
+        auto_levels_clip=getattr(args, "auto_levels_clip", None),
+    )
+
     if "web_srgb" in provided or getattr(args, "web_srgb", False):
         color_policy = "web_srgb"
     elif "color_policy" in provided:
@@ -488,6 +581,7 @@ def _make_options(args, src: Path, dst: Path, profile: Profile | None = None,
         cancel_file=Path(os.environ["BATCHRESIZE_CANCEL_FILE"]) if os.environ.get("BATCHRESIZE_CANCEL_FILE") else None,
         variants=tuple(variants),
         sharpen=sharpen_cfg,
+        enhancements=enhance_cfg,
         color_policy=color_policy,
         linear_light=linear_light,
         strip_personal_data=strip_personal,
@@ -499,6 +593,7 @@ def _make_options(args, src: Path, dst: Path, profile: Profile | None = None,
         source_fallback_quality=source_fallback_quality,
         allow_downscale_on_size_limit=allow_downscale_on_size_limit,
         fast_jpeg_decode=fast_jpeg_decode,
+        preserve_input_root=not getattr(args, "flat_output", False),
         processors=args.processors,
         readers=args.readers,
         writers=args.writers,
@@ -670,7 +765,7 @@ def _benchmark(opts, repeats: int, quiet: bool) -> int:
         gpu_dir = run_root / "gpu_0"
         cpu_dir = run_root / "cpu_0"
         for p in files:
-            rel = p.relative_to(opts.input_dir).with_suffix(".jpg")
+            rel = p.relative_to(opts.map_root).with_suffix(".jpg")
             g_file = gpu_dir / rel
             c_file = cpu_dir / rel
             if g_file.exists() and c_file.exists():
@@ -791,8 +886,59 @@ def _launch_gui_elsewhere() -> int:
     return 2
 
 
+def _run_upscale_cli(args) -> int:
+    """Entry point for --upscale / --upscale-benchmark."""
+    from . import upscale as up
+
+    preset = up.PRESETS.get(args.upscale_preset or "", {})
+    model_id = args.upscale_model or preset.get("model") or up.DEFAULT_MODEL_ID
+    if model_id not in up.MODELS_BY_ID:
+        raise ValueError(f"unknown upscale model {model_id!r}; see --upscale-list-models")
+    device = args.upscale_device or preset.get("device") or "auto"
+    tile = args.upscale_tile if args.upscale_tile is not None else preset.get("tile", 0)
+    overlap = args.upscale_overlap if args.upscale_overlap is not None else preset.get("overlap", 16)
+    threads = args.upscale_threads if args.upscale_threads is not None else preset.get("threads", 0)
+    fmt = args.upscale_format or preset.get("format") or "png"
+    jpeg_quality = args.upscale_jpeg_quality if args.upscale_jpeg_quality is not None else preset.get("jpeg_quality", 92)
+    suffix = args.upscale_suffix if args.upscale_suffix is not None else "_upscaled"
+    alpha = args.upscale_alpha or preset.get("alpha") or "lanczos"
+    sharpen = args.upscale_sharpen or preset.get("sharpen") or "off"
+    max_side = args.upscale_max_side or 0
+    if not up.is_installed(model_id):
+        raise RuntimeError(
+            f"model {model_id} is not installed; run: python -m batchresize --upscale-download-model {model_id}"
+        )
+    if args.upscale_benchmark:
+        result = up.benchmark(
+            model_id, device=device, tile=tile, overlap=overlap, threads=int(threads or 0),
+            sample=Path(args.upscale_benchmark_sample).expanduser() if args.upscale_benchmark_sample else None,
+            input_dir=Path(args.input).expanduser(),
+            repeats=max(1, int(args.upscale_benchmark_repeats)), log=print,
+        )
+        print("upscale-bench-summary: " + json.dumps(result, ensure_ascii=False))
+        return 0
+    src = Path(args.input).expanduser()
+    dst = Path(args.output).expanduser()
+    if not src.is_dir():
+        raise SystemExit(f"error: input folder not found: {src}")
+    if src.resolve() == dst.resolve():
+        raise SystemExit("error: output folder must differ from the input folder")
+    opts = up.UpscaleOptions(
+        input_dir=src, output_dir=dst, model=model_id, device=device, tile=int(tile),
+        overlap=int(overlap), fmt=fmt, jpeg_quality=int(jpeg_quality), suffix=suffix,
+        alpha=alpha, sharpen=sharpen, max_side=int(max_side),
+        limit=int(args.upscale_limit or 0), overwrite=bool(args.upscale_overwrite),
+        skip_existing=not bool(args.upscale_overwrite), threads=int(threads or 0), log=print,
+    )
+    report = up.run_batch(opts)
+    return 0 if report["failed"] == 0 and not report["interrupted"] else (130 if report["interrupted"] else 1)
+
+
 def _main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        # Launching without arguments opens the desktop UI directly (no menu).
+        raw_argv = ["--gui"]
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     provided = _provided_dests(raw_argv, parser)
@@ -809,6 +955,23 @@ def _main(argv: Optional[list[str]] = None) -> int:
 
     if args.doctor:
         return doctor_report()
+
+    if args.upscale_list_models or args.upscale_download_model or args.upscale_download_all:
+        from . import upscale as up
+
+        if args.upscale_list_models:
+            print(up.describe_models())
+        if args.upscale_download_model:
+            target = up.download_model(args.upscale_download_model, log=print)
+            print(f"installed     : {target}")
+        if args.upscale_download_all:
+            for model in up.MODEL_CATALOG:
+                target = up.download_model(model.id, log=print)
+                print(f"installed     : {target}")
+        return 0
+
+    if args.upscale or args.upscale_benchmark:
+        return _run_upscale_cli(args)
 
     profile = _load_cli_profile(args)
     src, dst = _resolve_paths(args)

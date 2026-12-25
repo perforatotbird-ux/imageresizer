@@ -3,6 +3,8 @@
 # These are supported ranges, NOT a tested Windows lockfile.
 cupy-cuda12x>=14.0,<15
 nvidia-nvjpeg-cu12>=12.4,<13
+nvidia-nvjpeg2k-cu12>=0.12.0,<0.13
+nvidia-nvtiff-cu12>=0.9.0,<0.10
 nvidia-nvimgcodec-cu12>=0.9.0,<0.10
 nvidia-cuda-runtime-cu12>=12.4,<13
 nvidia-cuda-nvcc-cu12>=12.4,<13

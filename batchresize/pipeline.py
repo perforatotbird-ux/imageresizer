@@ -21,7 +21,7 @@ from typing import Iterable, Optional
 from .cpu_backend import CpuEngine, decode_to_rgb
 from .validation import dimensions, positive
 from .safety import (atomic_write, check_roots, path_key, protect_target,
-                     source_identities, ResumeState)
+                     reject_links, source_identities, ResumeState)
 from .geometry import Plan, compute_box, make_plan
 from .imageio_meta import (SourceMeta, has_alpha_hint, is_truncated_jpeg,
                            read_source_meta, splice_metadata)
@@ -97,6 +97,7 @@ class RunOptions:
     cancel_file: Optional[Path] = None
     variants: tuple[OutputVariant, ...] = ()
     sharpen: Any = None
+    enhancements: Any = None
     color_policy: str = "preserve_rgb"
     linear_light: bool = False
     strip_personal_data: bool = False
@@ -108,6 +109,7 @@ class RunOptions:
     source_fallback_quality: int = FALLBACK_QUALITY
     allow_downscale_on_size_limit: bool = False
     fast_jpeg_decode: bool = False
+    preserve_input_root: bool = True
     processors: Optional[int] = None
     readers: Optional[int] = None
     writers: Optional[int] = None
@@ -180,6 +182,16 @@ class RunOptions:
         from .sharpen import SharpenConfig, parse_sharpen
         if not isinstance(self.sharpen, SharpenConfig):
             object.__setattr__(self, "sharpen", parse_sharpen(self.sharpen))
+        from .enhancements import EnhanceConfig, parse_enhancements
+        if not isinstance(self.enhancements, EnhanceConfig):
+            if isinstance(self.enhancements, str):
+                object.__setattr__(self, "enhancements", EnhanceConfig.from_preset(self.enhancements))
+            elif isinstance(self.enhancements, dict):
+                object.__setattr__(self, "enhancements", parse_enhancements(**self.enhancements))
+            elif self.enhancements is None:
+                object.__setattr__(self, "enhancements", EnhanceConfig())
+            else:
+                raise ValueError("invalid enhancements specification")
         from .color_management import canonical_color_policy
         object.__setattr__(self, "color_policy", canonical_color_policy(self.color_policy))
         if not isinstance(self.linear_light, bool):
@@ -196,6 +208,23 @@ class RunOptions:
                 raise ValueError(f"{name} must be an integer")
         if self.max_source_bytes > self.max_queued_bytes:
             raise ValueError("source byte limit exceeds queued byte budget")
+        if not isinstance(self.preserve_input_root, bool):
+            raise ValueError("preserve_input_root must be a boolean")
+
+    @property
+    def map_root(self) -> Path:
+        """Relative-path base for output files.
+
+        With ``preserve_input_root=True`` (default) the input folder's own name
+        becomes the top-level folder inside ``output_dir``, e.g. input ``Test``
+        and output ``Out`` produce ``Out/Test/<subfolders>/image.jpg``.
+        """
+        return self.input_dir.parent if self.preserve_input_root else self.input_dir
+
+    def output_content_root(self, variant_id: Optional[str] = None) -> Path:
+        """Root folder holding the mirrored input tree for one output stream."""
+        base = self.output_dir / variant_id if variant_id is not None else self.output_dir
+        return base / self.input_dir.name if self.preserve_input_root else base
 
 
 @dataclass(frozen=True)
@@ -339,7 +368,16 @@ def discover(root: Path, exclude: Optional[Path] = None,
              limit: Optional[int] = None, on_error=None) -> list[Path]:
     """Recursive scan, skipping the output tree. Sorted for determinism."""
     root = Path(root)
-    exclude = Path(exclude).resolve() if exclude else None
+    exclude_resolved: Optional[Path] = None
+    if exclude:
+        try:
+            p = Path(exclude)
+            if str(p).strip():
+                exclude_resolved = p.resolve()
+        except (OSError, RuntimeError) as exc:
+            if on_error is not None:
+                on_error(Path(exclude), exc)
+
     found: list[Path] = []
     stack = [root]
     while stack:
@@ -348,24 +386,36 @@ def discover(root: Path, exclude: Optional[Path] = None,
             with os.scandir(d) as it:
                 for entry in it:
                     try:
-                        # Skip Windows junctions/reparse points also on Python 3.10,
-                        # which has no Path.is_junction(). Never traverse aliases.
-                        if (entry.is_symlink() or getattr(entry.stat(follow_symlinks=False),
-                                                         "st_file_attributes", 0) & 0x400):
-                            continue
+                        is_symlink = entry.is_symlink()
+                        st_attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                        is_reparse_point = bool(st_attrs & 0x400)
+
                         if entry.is_dir(follow_symlinks=False):
-                            sub = Path(entry.path)
-                            if exclude is not None and sub.resolve() == exclude:
+                            # Skip directory symlinks and directory junctions (never traverse aliases)
+                            if is_symlink or is_reparse_point:
                                 continue
+                            sub = Path(entry.path)
+                            if exclude_resolved is not None:
+                                try:
+                                    if sub.resolve() == exclude_resolved:
+                                        continue
+                                except (OSError, RuntimeError) as exc:
+                                    if on_error is not None:
+                                        on_error(sub, exc)
+                                    continue
                             stack.append(sub)
                         elif entry.is_file(follow_symlinks=False):
+                            # Never traverse symlink files, but regular files with
+                            # reparse point attributes (e.g. OneDrive placeholders) are preserved.
+                            if is_symlink:
+                                continue
                             if Path(entry.name).suffix.lower() in SUPPORTED_EXTS:
                                 found.append(Path(entry.path))
-                    except OSError as exc:
+                    except (OSError, RuntimeError) as exc:
                         if on_error is None:
                             raise
                         on_error(Path(entry.path), exc)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             if on_error is None:
                 raise
             on_error(d, exc)
@@ -374,6 +424,49 @@ def discover(root: Path, exclude: Optional[Path] = None,
         positive(limit, "limit")
         found = found[:limit]
     return found
+
+
+def mirror_directory_tree(root: Path, target_root: Path, out_root: Path,
+                          exclude: Optional[Path] = None) -> None:
+    """Recreate the input subfolder hierarchy (including empty folders).
+
+    Never follows directory symlinks/junctions, skips ``exclude`` (the output
+    directory when it sits inside the input tree), and rejects symlinked output
+    directories. Individual directory failures are non-fatal: image writes
+    create their own parent directories atomically later.
+    """
+    target_root.mkdir(parents=True, exist_ok=True)
+    reject_links(target_root, out_root)
+    exclude_resolved: Optional[Path] = None
+    if exclude is not None:
+        try:
+            exclude_resolved = Path(exclude).resolve()
+        except (OSError, RuntimeError):
+            exclude_resolved = None
+    stack = [(Path(root), target_root)]
+    while stack:
+        src_dir, dst_dir = stack.pop()
+        try:
+            with os.scandir(src_dir) as it:
+                entries = list(it)
+        except (OSError, RuntimeError):
+            continue
+        for entry in entries:
+            try:
+                st_attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                if entry.is_symlink() or (st_attrs & 0x400):
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                sub = Path(entry.path)
+                if exclude_resolved is not None and sub.resolve() == exclude_resolved:
+                    continue
+                dst_sub = dst_dir / entry.name
+                reject_links(dst_sub, out_root)
+                dst_sub.mkdir(parents=True, exist_ok=True)
+                stack.append((sub, dst_sub))
+            except (OSError, RuntimeError):
+                continue
 
 
 def build_output_map(files: Iterable[Path], root: Path,
@@ -960,12 +1053,27 @@ class Pipeline:
             def encode_fn(im, q):
                 return engine.encode(im, q, task.subsampling, task.qtables)
 
+            def encode_std(im, q):
+                return engine.encode(im, q, task.subsampling, None)
+
             if task.qtables is not None:
-                # "Same as source": the quantisation tables fix the
-                # compression, a quality search cannot change it.
-                jpeg = splice_check(encode_fn(small, task.quality))
-                actual_quality = task.quality
-                target_size_achieved = len(jpeg) <= max_bytes
+                # "Same as source": try encoding with source tables first.
+                source_jpeg = splice_check(encode_fn(small, task.quality))
+                if len(source_jpeg) <= max_bytes:
+                    jpeg = source_jpeg
+                    actual_quality = task.quality
+                    target_size_achieved = True
+                else:
+                    # Source tables exceed max_bytes. Fall back to standard JPEG
+                    # quality optimization to satisfy the target size constraint.
+                    jpeg, actual_quality, target_size_achieved = optimize_jpeg_quality(
+                        encode_std,
+                        small,
+                        initial_quality=task.quality,
+                        min_quality=self.opts.min_quality,
+                        max_bytes=max_bytes,
+                        splice_fn=splice_check,
+                    )
             else:
                 jpeg, actual_quality, target_size_achieved = optimize_jpeg_quality(
                     encode_fn,
@@ -979,22 +1087,53 @@ class Pipeline:
             if not target_size_achieved and self.opts.allow_downscale_on_size_limit:
                 import cv2
                 is_gpu_arr = hasattr(engine, "cp") and isinstance(small, engine.cp.ndarray)
-                host_img = engine.cp.asnumpy(small) if is_gpu_arr else small
-                curr_img = host_img
+                host_img = None if is_gpu_arr else small
+                curr_w, curr_h = small.shape[1], small.shape[0]
                 for scale_factor in (0.85, 0.70, 0.50, 0.35, 0.25):
                     nw = max(8, int(round(small.shape[1] * scale_factor)))
                     nh = max(8, int(round(small.shape[0] * scale_factor)))
-                    if nw >= curr_img.shape[1] and nh >= curr_img.shape[0]:
+                    if nw >= curr_w and nh >= curr_h:
                         continue
-                    curr_img = cv2.resize(host_img, (nw, nh), interpolation=cv2.INTER_AREA)
-                    dev_img = engine.to_device(curr_img) if is_gpu_arr else curr_img
+                    curr_w, curr_h = nw, nh
+
+                    if is_gpu_arr and small.ndim == 3 and small.shape[2] == 3:
+                        try:
+                            down_plan = Plan(
+                                src_w=small.shape[1],
+                                src_h=small.shape[0],
+                                out_w=nw,
+                                out_h=nh,
+                                x0=0.0,
+                                y0=0.0,
+                                cw=float(small.shape[1]),
+                                ch=float(small.shape[0]),
+                            )
+                            if self.opts.linear_light:
+                                dev_img = engine.resize(small, down_plan, linear_light=True)
+                            else:
+                                dev_img = engine.resize(small, down_plan)
+                        except Exception:
+                            if host_img is None:
+                                host_img = engine.cp.asnumpy(small)
+                            curr_img = cv2.resize(host_img, (nw, nh), interpolation=cv2.INTER_AREA)
+                            dev_img = engine.to_device(curr_img)
+                    else:
+                        if host_img is None:
+                            host_img = engine.cp.asnumpy(small) if is_gpu_arr else small
+                        curr_img = cv2.resize(host_img, (nw, nh), interpolation=cv2.INTER_AREA)
+                        dev_img = engine.to_device(curr_img) if is_gpu_arr else curr_img
+                    trial_achieved = False
+                    trial_jpeg = None
+                    trial_q = task.quality
                     if task.qtables is not None:
                         trial_jpeg = splice_check(encode_fn(dev_img, task.quality))
                         trial_q = task.quality
                         trial_achieved = len(trial_jpeg) <= max_bytes
-                    else:
+                    if not trial_achieved:
+                        def encode_dev_std(im, q):
+                            return engine.encode(im, q, task.subsampling, None)
                         trial_jpeg, trial_q, trial_achieved = optimize_jpeg_quality(
-                            encode_fn,
+                            encode_dev_std,
                             dev_img,
                             initial_quality=task.quality,
                             min_quality=self.opts.min_quality,
@@ -1115,6 +1254,10 @@ class Pipeline:
             else:
                 img = engine.apply_orientation(img, job.meta.orientation)
 
+            if self.opts.enhancements.chroma_denoise.enabled:
+                from .enhancements import apply_chroma_denoise
+                img = apply_chroma_denoise(img, self.opts.enhancements.chroma_denoise.radius, is_bgr=True)
+
             t2 = time.perf_counter()
             count = max(1, len(tasks))
             for task in tasks:
@@ -1139,7 +1282,7 @@ class Pipeline:
                             comp_lin = composite_linear_bg(
                                 res_premul, self.opts.bg_color, is_premultiplied=True
                             )
-                            small = linear_to_srgb(comp_lin)[:, :, ::-1]
+                            small = linear_to_srgb(comp_lin, dither=self.opts.enhancements.dither)[:, :, ::-1]
                         else:
                             # Channel order is irrelevant to the per-channel LUT
                             # and to the resampler, so stay in BGR and skip two
@@ -1147,13 +1290,22 @@ class Pipeline:
                             res_lin = resample_cpu_float(
                                 srgb_to_linear(img), exec_plan, self.opts.filter_name
                             )
-                            small = linear_to_srgb(res_lin)
+                            small = linear_to_srgb(res_lin, dither=self.opts.enhancements.dither)
                     else:
                         small = engine.resize(img, exec_plan)
 
+                    if self.opts.enhancements.auto_levels.enabled:
+                        from .enhancements import apply_auto_levels
+                        small = apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent, is_bgr=True)
+                    if self.opts.enhancements.clarity.enabled:
+                        from .enhancements import apply_clarity
+                        small = apply_clarity(small, self.opts.enhancements.clarity.amount, is_bgr=True)
                     if self.opts.sharpen.enabled:
                         from .sharpen import apply_sharpen
                         small = apply_sharpen(small, self.opts.sharpen)
+                    if self.opts.enhancements.vibrance.enabled:
+                        from .enhancements import apply_vibrance
+                        small = apply_vibrance(small, self.opts.enhancements.vibrance.amount, is_bgr=True)
                     if task.plan.is_pad:
                         from .geometry import apply_pad
                         small = apply_pad(small, task.plan, self.opts.bg_color)
@@ -1197,17 +1349,20 @@ class Pipeline:
                 self._gpu_fallback(batch[0], RuntimeError(error))
 
     def _process_gpu_batch_inner(self, batch):
-        if self.opts.linear_light:
-            for job in batch:
-                self._gpu_fallback(job, RuntimeError("linear-light resize is not supported on GPU backend"))
-            return
-
         # Managed colour conversion cannot copy a CMYK/gray profile onto RGB.
-        from .color_management import COLOR_POLICY_SRGB
+        from .color_management import COLOR_POLICY_SRGB, get_icc_profile_kind
         if self.opts.color_policy == COLOR_POLICY_SRGB:
-            managed = [j for j in batch if j.meta.icc or j.meta.mode not in ("RGB", "RGBA")]
+            managed = [
+                j for j in batch
+                if (j.meta.icc and get_icc_profile_kind(j.meta.icc) not in ("srgb", "display_p3"))
+                or j.meta.mode not in ("RGB", "RGBA", "L")
+            ]
         else:
-            managed = [j for j in batch if j.meta.icc and j.meta.mode not in ("RGB", "RGBA", "P")]
+            managed = [
+                j for j in batch
+                if (j.meta.icc and j.meta.mode not in ("RGB", "RGBA", "P"))
+                or j.meta.mode not in ("RGB", "RGBA", "L")
+            ]
         for job in managed:
             self._process_hybrid_one(job)
         batch = [j for j in batch if j not in managed]
@@ -1225,20 +1380,44 @@ class Pipeline:
                 continue
             try:
                 t1 = time.perf_counter()
+                if self.opts.color_policy == COLOR_POLICY_SRGB and job.meta.icc:
+                    kind = get_icc_profile_kind(job.meta.icc)
+                    if kind == "display_p3" and hasattr(self.engine, "convert_display_p3_to_srgb"):
+                        arr = self.engine.convert_display_p3_to_srgb(arr)
                 if int(arr.shape[2]) == 4:
-                    arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
+                    if self.opts.linear_light:
+                        try:
+                            arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color, linear_light=True)
+                        except TypeError:
+                            arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
+                    else:
+                        arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
                 elif job.has_alpha:
                     raise ValueError("decoder dropped source alpha")
+                if self.opts.enhancements.chroma_denoise.enabled:
+                    arr = self.engine.apply_chroma_denoise(arr, self.opts.enhancements.chroma_denoise.radius)
                 self._sync_profile()
                 t2 = time.perf_counter()
                 tasks = self._job_tasks(job)
                 count = max(1, len(tasks))
                 for task in tasks:
                     try:
-                        small = self.engine.resize(arr, task.plan)
+                        if self.opts.linear_light:
+                            try:
+                                small = self.engine.resize(arr, task.plan, linear_light=True, dither=self.opts.enhancements.dither)
+                            except TypeError:
+                                small = self.engine.resize(arr, task.plan)
+                        else:
+                            small = self.engine.resize(arr, task.plan)
+                        if self.opts.enhancements.auto_levels.enabled:
+                            small = self.engine.apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent)
+                        if self.opts.enhancements.clarity.enabled:
+                            small = self.engine.apply_clarity(small, self.opts.enhancements.clarity.amount)
                         if self.opts.sharpen.enabled:
                             from .sharpen import apply_sharpen
                             small = apply_sharpen(small, self.opts.sharpen)
+                        if self.opts.enhancements.vibrance.enabled:
+                            small = self.engine.apply_vibrance(small, self.opts.enhancements.vibrance.amount)
                         if task.plan.is_pad:
                             from .geometry import apply_pad
                             small = apply_pad(small, task.plan, self.opts.bg_color)
@@ -1267,10 +1446,6 @@ class Pipeline:
         self._process_gpu_batch([job])
 
     def _process_hybrid_one(self, job):
-        if self.opts.linear_light:
-            self._gpu_fallback(job, RuntimeError("linear-light resize is not supported on GPU backend"))
-            return
-
         try:
             with self._working(job):
                 self._process_hybrid_inner(job)
@@ -1290,15 +1465,35 @@ class Pipeline:
                 self._sync_profile()
                 t2 = time.perf_counter()
                 if int(arr.shape[2]) == 4:
-                    arr = engine.alpha_to_rgb(arr, self.opts.bg_color)
+                    if self.opts.linear_light:
+                        try:
+                            arr = engine.alpha_to_rgb(arr, self.opts.bg_color, linear_light=True)
+                        except TypeError:
+                            arr = engine.alpha_to_rgb(arr, self.opts.bg_color)
+                    else:
+                        arr = engine.alpha_to_rgb(arr, self.opts.bg_color)
+                if self.opts.enhancements.chroma_denoise.enabled:
+                    arr = engine.apply_chroma_denoise(arr, self.opts.enhancements.chroma_denoise.radius)
                 self._sync_profile()
                 tasks = self._job_tasks(job)
                 count = max(1, len(tasks))
                 for task in tasks:
-                    small = engine.resize(arr, task.plan)
+                    if self.opts.linear_light:
+                        try:
+                            small = engine.resize(arr, task.plan, linear_light=True, dither=self.opts.enhancements.dither)
+                        except TypeError:
+                            small = engine.resize(arr, task.plan)
+                    else:
+                        small = engine.resize(arr, task.plan)
+                    if self.opts.enhancements.auto_levels.enabled:
+                        small = engine.apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent)
+                    if self.opts.enhancements.clarity.enabled:
+                        small = engine.apply_clarity(small, self.opts.enhancements.clarity.amount)
                     if self.opts.sharpen.enabled:
                         from .sharpen import apply_sharpen
                         small = apply_sharpen(small, self.opts.sharpen)
+                    if self.opts.enhancements.vibrance.enabled:
+                        small = engine.apply_vibrance(small, self.opts.enhancements.vibrance.amount)
                     if task.plan.is_pad:
                         from .geometry import apply_pad
                         small = apply_pad(small, task.plan, self.opts.bg_color)
@@ -1448,8 +1643,9 @@ class Pipeline:
             "bg_color", "keep_exif", "keep_icc", "optimize_huffman",
             "color_policy", "linear_light", "strip_personal_data", "keep_datetime",
             "crop_anchor", "crop_focus", "max_file_size", "min_quality", "allow_downscale_on_size_limit",
-            "fast_jpeg_decode")}
+            "fast_jpeg_decode", "preserve_input_root")}
         config["sharpen"] = opts.sharpen.to_dict()
+        config["enhancements"] = opts.enhancements.to_dict()
         from . import __version__
         from importlib.metadata import version, PackageNotFoundError
         versions = {}
@@ -1489,7 +1685,8 @@ class Pipeline:
             self._discovery_errors.append((str(path), str(exc)))
         all_files = (discover(opts.input_dir, opts.output_dir, on_error=scan_error)
                      if self._fixed_files is None else list(self._fixed_files))
-        if any(not p.is_relative_to(opts.input_dir) for p in all_files):
+        norm_input = opts.input_dir.resolve()
+        if any(not p.is_relative_to(opts.input_dir) and not p.resolve().is_relative_to(norm_input) for p in all_files):
             raise ValueError("frozen input escapes input directory")
         files = all_files[:opts.limit] if opts.limit is not None else all_files
         self.scan_seconds = time.perf_counter() - scan_start
@@ -1498,12 +1695,27 @@ class Pipeline:
         self._identities = source_identities(all_files)
         self._variant_maps = {}
         self._targets_by_source = {}
+        map_root = opts.map_root
+        streams: list[tuple[Optional[str], Path]] = (
+            [(variant.id, opts.output_dir / variant.id) for variant in opts.variants]
+            if opts.variants else [(None, opts.output_dir)]
+        )
+        # Recreate the source folder hierarchy (including empty subfolders)
+        # inside <output>/<input folder name>/ (per-variant root when variants are used).
+        for variant_id, out_base in streams:
+            mirror_directory_tree(
+                opts.input_dir, opts.output_content_root(variant_id),
+                out_base, exclude=opts.output_dir)
         if opts.variants:
             for variant in opts.variants:
+                out_base = opts.output_dir / variant.id
+                expected_root = opts.output_content_root(variant.id)
                 previous = self._resume.previous_mapping(
                     all_files, opts.input_dir, variant.id)
+                previous = {k: v for k, v in previous.items()
+                            if v.is_relative_to(expected_root)}
                 self._variant_maps[variant.id] = build_output_map(
-                    files, opts.input_dir, opts.output_dir / variant.id, previous)
+                    files, map_root, out_base, previous)
             self._out_map = self._variant_maps[opts.variants[0].id]
             for src in files:
                 self._targets_by_source[src] = {
@@ -1511,9 +1723,12 @@ class Pipeline:
                     for variant in opts.variants
                 }
         else:
+            expected_root = opts.output_content_root()
             previous = self._resume.previous_mapping(all_files, opts.input_dir)
+            previous = {k: v for k, v in previous.items()
+                        if v.is_relative_to(expected_root)}
             self._out_map = build_output_map(
-                files, opts.input_dir, opts.output_dir, previous)
+                files, map_root, opts.output_dir, previous)
             for src in files:
                 self._targets_by_source[src] = {None: self._out_map[src]}
         for mapping in self._targets_by_source.values():
@@ -1627,6 +1842,7 @@ class Pipeline:
             "engine": self.backend,
             "filter": self.opts.filter_name,
             "sharpen": self.opts.sharpen.to_dict(),
+            "enhancements": self.opts.enhancements.to_dict(),
             "color_policy": self.opts.color_policy,
             "linear_light": self.opts.linear_light,
             "strip_personal_data": self.opts.strip_personal_data,

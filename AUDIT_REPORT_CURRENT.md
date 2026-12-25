@@ -8,6 +8,15 @@ this audit.
 Machine-readable findings: `AUDIT_FINDINGS.json`.
 Test commands and raw results: `AUDIT_TEST_RESULTS.md`.
 
+> **Current status (synced 2026-10-30).** Sections 1–9 record the audit at
+> `b4fc6b6`; statuses in section 4 are as-of-audit. The remediation pass at the
+> end of this file is authoritative, and `AUDIT_FINDINGS.json` mirrors it:
+> AUD-001, AUD-002, AUD-006, AUD-007, AUD-008, AUD-009 — **FIXED**;
+> AUD-003 — **RETRACTED** (false positive, the implementation was correct);
+> AUD-004, AUD-005 — **OPEN, environment only** (not product defects);
+> IR-17 / IR-18 / IR-26 — **open product limitations**, documented as such.
+> Documented suite: 392 passed, 5 skipped (`README.md`, `PERFORMANCE_FINAL.md`).
+
 ---
 
 ## 1. Executive summary
@@ -28,9 +37,14 @@ Three things need attention before this is trustworthy as a daily tool:
 2. **A leftover `.batchresize.lock` permanently blocks the output folder**
    with an unhelpful `[Errno 17] File exists` (AUD-002). Any abnormal
    termination leaves one behind.
-3. **The `mitchell` filter is not the Mitchell kernel** — a wrong constant
-   term (AUD-003), and the existing unit test *asserts the wrong numbers*, so
-   the suite is blind to it.
+3. ~~**The `mitchell` filter is not the Mitchell kernel** — a wrong constant
+   term (AUD-003), and the existing unit test *asserts the wrong numbers*.~~
+   **RETRACTED:** AUD-003 was a false positive. The implementation satisfies
+   the DC-gain and B-spline anchors, the tests assert the correct values, and
+   no code change was made (see section 4).
+
+Items 1 and 2 above were fixed in the remediation pass, and item 3 was
+retracted; none of the three is open.
 
 Also note that the throughput figures documented in `README.md` and
 `REPORT.md` (1.8–2.2×, 46–62 files/s) do not reproduce at HEAD: measured
@@ -92,7 +106,7 @@ Documentation drift worth noting: CLI defaults are pinned to this machine
 Priority legend: P0 = data loss risk, P1 = serious defect, P2 = moderate,
 P3 = minor.
 
-### AUD-001 — `report.json` always reports CPU routes (P1, CONFIRMED)
+### AUD-001 — `report.json` always reports CPU routes (P1, CONFIRMED -> FIXED)
 
 * **Where:** `pipeline.py:1126` (label `"nvimgcodec-auto"`) and
   `pipeline.py:1477-1479` (`actual_routes` derivation testing for
@@ -109,7 +123,7 @@ P3 = minor.
 * **Fix:** one canonical name set used by both writers and readers + a unit
   test that asserts routes for each engine.
 
-### AUD-002 — Stale `.batchresize.lock` blocks the output folder (P1, CONFIRMED)
+### AUD-002 — Stale `.batchresize.lock` blocks the output folder (P1, CONFIRMED -> FIXED)
 
 * **Where:** `safety.py:96-107`.
 * **Reproduction:** `mkdir out; echo 1234 > out/.batchresize.lock; run …` →
@@ -141,7 +155,7 @@ so this cannot regress.
 
 *(Retraction recorded in `AUDIT_FINDINGS.json` as AUD-003/RETRACTED.)*
 
-### AUD-004 — Preview tests fail only in the full suite (P2, environment)
+### AUD-004 — Preview tests fail only in the full suite (P2, OPEN — environment only)
 
 `tests/test_preview.py` fails all six tests after other tests have run,
 because the audit sandbox kills the preview worker subprocess during bulk
@@ -149,24 +163,24 @@ deletion (`SAFE_DELETE_BULK_GUARD_ERROR`, 0xC0000005). Passing in isolation.
 Not a product defect on Windows, but the worker's per-request temp churn is a
 robustness smell worth reducing.
 
-### AUD-005 — Symlink guard untestable in this sandbox (P2, environment)
+### AUD-005 — Symlink guard untestable in this sandbox (P2, OPEN — environment only)
 
 Symlink creation is silently swallowed; the guard in `safety.py` was verified
 by monkeypatching `is_symlink` and works. The test should skip with a reason
 when the sandbox swallows the link.
 
-### AUD-006 — Documented performance no longer reproduces (P3, CONFIRMED)
+### AUD-006 — Documented performance no longer reproduces (P3, CONFIRMED -> FIXED)
 
 `README.md`/`REPORT.md` claim 1.8–2.2× at 46–62 files/s. At HEAD: CPU
 12.0 files/s, GPU 14.3 files/s (**1.19×**) on 24 × 1800×1200 → 1024 px. The
 documents describe the earlier prototype pipeline.
 
-### AUD-007 — Quality preset aliases duplicated (P3, CONFIRMED)
+### AUD-007 — Quality preset aliases duplicated (P3, CONFIRMED -> FIXED)
 
 `high=light=90`, `balanced=medium=80`, `compact=strong=65`; `--help` omits
 `maximum=95` and `small=60`.
 
-### AUD-008 — `--skip-existing` with a changed config is a silent no-op (P2, PROBABLE)
+### AUD-008 — `--skip-existing` with a changed config is a silent no-op (P2, PROBABLE -> FIXED (documented))
 
 Measured `processed=0, skipped=0` when only quality changed; the code path
 records `FileExistsError("… use --overwrite")` per output. Either regenerate
@@ -217,10 +231,10 @@ or say so in the flag's help.
 
 | Risk | Likelihood | Impact | Notes |
 |---|---|---|---|
-| A failed/killed run blocks the output folder | high | medium | AUD-002; workaround is deleting a hidden file |
-| Reports show the wrong engine | certain (every run) | medium | AUD-001; masks genuine fallbacks |
-| Mitchel filter differs from documentation | certain | low | AUD-003; visual impact subtle |
-| Silent no-op with `--skip-existing` + changed config | medium | medium | AUD-008; may surprise users |
+| A failed/killed run blocks the output folder | high | medium | AUD-002 — FIXED: stale locks are taken over automatically, `--unlock` exists |
+| Reports show the wrong engine | certain (every run) | medium | AUD-001 — FIXED: routes derive from `actual_route_flags()` |
+| Mitchel filter differs from documentation | certain | low | AUD-003 — RETRACTED: implementation was correct |
+| Silent no-op with `--skip-existing` + changed config | medium | medium | AUD-008 — FIXED (documented): help and error text require `--overwrite` |
 | Originals overwritten or lost | low | high | guards present; link rejection unverified here |
 | Unbounded memory on huge inputs | low | high | soft budgets only; 100 MP cap via `validation.dimensions` |
 
@@ -229,13 +243,14 @@ No evidence of original-file corruption was found in any tested scenario.
 
 ---
 
-## 8. Recommended remediation order
+## 8. Recommended remediation order (all items completed — see the remediation pass)
 
 1. **AUD-001** — one source of truth for route labels; assert routes per
    engine in a unit test. (30 lines of code + test)
 2. **AUD-002** — stale-lock detection (PID liveness / age), `--unlock`, clear
    error text.
-3. **AUD-003** — Mitchell constant + corrected reference test.
+3. **AUD-003** — ~~Mitchell constant + corrected reference test~~ **retracted**
+   as a false positive; a DC-gain guard test was added instead.
 4. **AUD-008** — regenerate (or clearly document) on config change with
    `--skip-existing`.
 5. **AUD-004/005** — make the two environment-sensitive tests skip with a
@@ -253,7 +268,7 @@ No evidence of original-file corruption was found in any tested scenario.
 |---|---|
 | AUD-001 | run each engine on a fixture; assert `actual_routes` matches and `backend_counts` label |
 | AUD-002 | dead-PID lock → run succeeds; live-PID lock → refusal with actionable message |
-| AUD-003 | `mitchell_kernel(0) == 5/6` plus a 9-point reference table; CPU/GPU agreement within 40 dB on a photo fixture |
+| AUD-003 | **RETRACTED** — original acceptance text (`mitchell_kernel(0) == 5/6`) was based on the false positive. Actual guard: `mitchell_kernel(0) == 8/9` and DC gain `k(0)+2k(1)+2k(2) == 1`, plus constant-field preservation |
 | AUD-008 | config change with `--skip-existing` either reprocesses all or fails with the documented message |
 | AUD-004/005 | preview suite passes when run twice standalone; link test skips when the sandbox swallows symlinks |
 | AUD-006 | any published throughput number must be reproducible by the documented command |

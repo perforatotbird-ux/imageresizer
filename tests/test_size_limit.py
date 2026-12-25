@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 
 from batchresize.size_limit import (
+    format_size,
     optimize_jpeg_quality,
     parse_size_bytes,
 )
@@ -29,6 +30,21 @@ class TestParseSizeBytes:
         assert parse_size_bytes("1.5MiB") == 1_572_864
         assert parse_size_bytes("1GiB") == 1_073_741_824
         assert parse_size_bytes("64kib") == 65_536
+
+    def test_russian_units_and_commas(self):
+        assert parse_size_bytes("800кб") == 800_000
+        assert parse_size_bytes("800 КБ") == 800_000
+        assert parse_size_bytes("1,5мб") == 1_500_000
+        assert parse_size_bytes("1,5 МБ") == 1_500_000
+        assert parse_size_bytes("500киб") == 512_000
+        assert parse_size_bytes("2,5 миб") == 2_621_440
+        assert parse_size_bytes("5000 байт") == 5000
+
+    def test_format_size(self):
+        assert format_size(500) == "500 B"
+        assert format_size(800_000) == "800 KB"
+        assert format_size(1_500_000) == "1.5 MB"
+        assert format_size(2_000_000_000) == "2 GB"
 
     def test_raw_integers_and_bytes(self):
         assert parse_size_bytes(5000) == 5000

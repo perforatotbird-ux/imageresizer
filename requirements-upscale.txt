@@ -1,0 +1,8 @@
+# Neural upscaling ("Upscale" tab and --upscale CLI).
+# GPU inference goes through DirectML (DirectX 12): works on GTX 1060 / Pascal
+# without cuDNN. Falls back to the CPU execution provider automatically.
+onnxruntime-directml>=1.20,<2
+
+# Only needed to convert official .pth weights to ONNX (--upscale-download-model):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install onnx

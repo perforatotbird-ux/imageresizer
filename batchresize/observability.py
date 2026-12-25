@@ -14,9 +14,31 @@ def compute_image_metrics(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, flo
     """Compute objective quality metrics (PSNR and MAE) between two images.
 
     Both images must have the same shape and dtype uint8.
+    Supports both NumPy (CPU) and CuPy (GPU) arrays.
     """
     if img_a.shape != img_b.shape:
         raise ValueError(f"image shapes must match: {img_a.shape} vs {img_b.shape}")
+
+    is_gpu = getattr(img_a, "__cuda_array_interface__", None) is not None or getattr(img_b, "__cuda_array_interface__", None) is not None
+    if is_gpu:
+        try:
+            import cupy as cp
+            ga = img_a if getattr(img_a, "__cuda_array_interface__", None) is not None else cp.asarray(img_a)
+            gb = img_b if getattr(img_b, "__cuda_array_interface__", None) is not None else cp.asarray(img_b)
+            diff = cp.abs(ga.astype(cp.float32) - gb.astype(cp.float32))
+            mae = float(cp.mean(diff).get())
+            mse = float(cp.mean(diff ** 2).get())
+            if mse == 0.0:
+                psnr = float("inf")
+            else:
+                psnr = 10.0 * math.log10((255.0 ** 2) / mse)
+            return {
+                "mae": round(mae, 4),
+                "mse": round(mse, 4),
+                "psnr_db": round(psnr, 2) if math.isfinite(psnr) else 999.0,
+            }
+        except Exception:
+            pass
 
     diff = np.abs(img_a.astype(np.float64) - img_b.astype(np.float64))
     mae = float(np.mean(diff))
@@ -69,6 +91,8 @@ def get_system_info() -> dict:
 
     # Attempt to detect GPU via CuPy
     try:
+        import warnings
+        warnings.filterwarnings("ignore", message=r".*CUDA path could not be detected.*", category=UserWarning)
         import cupy as cp
         dev = cp.cuda.Device(0)
         free_bytes, total_bytes = dev.mem_info

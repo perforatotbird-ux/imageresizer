@@ -42,9 +42,9 @@ def test_IR01_unsafe_roots_rejected(tmp_path, relation):
 
 def test_IR01_output_links_rejected(tmp_path):
     s=source(tmp_path); (s/'sub').mkdir(); (s/'sub/a.jpg').write_bytes(png())
-    o=tmp_path/'out';o.mkdir()
+    o=tmp_path/'out';(o/s.name).mkdir(parents=True)
     try:
-        (o/'sub').symlink_to(s/'sub',target_is_directory=True)
+        (o/s.name/'sub').symlink_to(s/'sub',target_is_directory=True)
     except OSError as e:
         if getattr(e, 'winerror', None) == 1314:
             pytest.skip('WinError 1314 symlink privilege')
@@ -52,7 +52,7 @@ def test_IR01_output_links_rejected(tmp_path):
     with pytest.raises(ValueError):run(s,o)
 
 def test_IR01_hardlinked_output_rejected(tmp_path):
-    s=source(tmp_path);o=tmp_path/'out';o.mkdir();os.link(s/'a.png',o/'a.jpg')
+    s=source(tmp_path);o=tmp_path/'out';(o/s.name).mkdir(parents=True);os.link(s/'a.png',o/s.name/'a.jpg')
     with pytest.raises(ValueError):run(s,o)
 
 def test_IR02_alpha_normalized_before_GPU(tmp_path):
@@ -153,9 +153,9 @@ def test_IR08_lightweight_CLI_import():
 def test_IR09_verified_resume_and_corruption(tmp_path):
     s=source(tmp_path);o=tmp_path/'out';assert run(s,o)['processed']==1
     assert run(s,o,skip_existing=True,overwrite=False)['skipped']==1
-    (o/'a.jpg').write_bytes(b'corrupt')
+    (o/s.name/'a.jpg').write_bytes(b'corrupt')
     r=run(s,o,skip_existing=True,overwrite=False);assert r['failed']==1 and r['skipped']==0
-    assert (o/'a.jpg').read_bytes()==b'corrupt'
+    assert (o/s.name/'a.jpg').read_bytes()==b'corrupt'
 
 def test_IR09_configuration_change_not_skipped(tmp_path):
     s=source(tmp_path);o=tmp_path/'out';run(s,o)
@@ -196,7 +196,7 @@ def test_IR14_valid_CMYK_profile(tmp_path):
     if not fixture.exists():pytest.skip('valid CMYK ICC fixture unavailable')
     s=source(tmp_path);(s/'a.png').unlink();Image.new('CMYK',(64,48),(40,100,150,20)).save(s/'a.jpg',icc_profile=fixture.read_bytes())
     o=tmp_path/'out';r=run(s,o);assert r['processed']==1
-    with Image.open(o/'a.jpg') as im:
+    with Image.open(o/s.name/'a.jpg') as im:
         im.load();profile=ImageCms.getOpenProfile(io.BytesIO(im.info['icc_profile']));assert profile.profile.xcolor_space.strip()=='RGB'
         ImageCms.profileToProfile(im,profile,ImageCms.createProfile('sRGB'),outputMode='RGB')
 
@@ -328,7 +328,7 @@ def test_cli_unlock_flag_clears_a_stale_lock(tmp_path):
     _write_lock(o/LOCK_NAME, {'pid': 999999, 'token': 7})
     # a stale lock is taken over automatically: the plain run now succeeds
     assert cli.main(['-i',str(s),'-o',str(o),'--size','thumb_256','--backend','cpu'])==0
-    assert (o/'a.jpg').exists() and not (o/LOCK_NAME).exists()
+    assert (o/s.name/'a.jpg').exists() and not (o/LOCK_NAME).exists()
     # --unlock also clears a stale lock and reports it
     _write_lock(o/LOCK_NAME, {'pid': 999999, 'token': 8})
     assert cli.main(['-i',str(s),'-o',str(o),'--size','thumb_256','--backend','cpu','--unlock'])==0
@@ -342,10 +342,10 @@ def test_cancel_file_saves_manifest(tmp_path):
 
 def test_IR09_deleted_source_target_stays_reserved(tmp_path):
     s=source(tmp_path);o=tmp_path/'out';run(s,o)
-    original=(o/'a.jpg').read_bytes();(s/'a.png').unlink();(s/'a.bmp').write_bytes(png())
+    original=(o/s.name/'a.jpg').read_bytes();(s/'a.png').unlink();(s/'a.bmp').write_bytes(png())
     assert run(s,o)['processed']==1
     state=json.loads((o/'.batchresize-state.json').read_text())['entries']
-    assert state['a.bmp']['output']=='a__2.jpg' and (o/'a.jpg').read_bytes()==original
+    assert state['a.bmp']['output']==s.name+'/a__2.jpg' and (o/s.name/'a.jpg').read_bytes()==original
 
 def test_IR19_benchmark_never_times_skips(tmp_path,monkeypatch):
     monkeypatch.setattr(cli,'GpuEngine',lambda **kw:(_ for _ in ()).throw(RuntimeError('no GPU')))
@@ -383,16 +383,16 @@ def test_IR10_fractional_integer_contracts(tmp_path,kw):
 
 def test_IR15_metadata_failure_is_visible_and_preserves_output(tmp_path,monkeypatch):
     import batchresize.pipeline as mod
-    s=source(tmp_path);o=tmp_path/'out';run(s,o);before=(o/'a.jpg').read_bytes()
+    s=source(tmp_path);o=tmp_path/'out';run(s,o);before=(o/s.name/'a.jpg').read_bytes()
     monkeypatch.setattr(mod,'splice_metadata',lambda *a,**kw:(_ for _ in ()).throw(ValueError('bad EXIF')))
-    rep=run(s,o);assert rep['failed']==1 and rep['processed']==0 and (o/'a.jpg').read_bytes()==before
+    rep=run(s,o);assert rep['failed']==1 and rep['processed']==0 and (o/s.name/'a.jpg').read_bytes()==before
 
 @pytest.mark.parametrize('mode,transparency',[('RGB',(0,0,0)),('L',0),('P',0)])
 def test_IR13_CPU_transparency_composites_actual_pixels(tmp_path,mode,transparency):
     s=tmp_path/'src';s.mkdir();(s/'a.png').write_bytes(png(mode,transparency=transparency))
     rep=run(s,tmp_path/'out',bg_color=(255,255,255),quality=100,subsampling=0)
     assert rep['processed']==1
-    with Image.open(tmp_path/'out/a.jpg') as im:
+    with Image.open(tmp_path/'out'/s.name/'a.jpg') as im:
         a=np.asarray(im);assert a.min()>=254
 
 def test_IR15_EXIF_parser_failure_is_not_silent(monkeypatch):

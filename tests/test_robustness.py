@@ -35,7 +35,7 @@ def test_auto_backend_falls_back_to_cpu(tmp_path, monkeypatch, capsys):
                      "--backend", "auto", "--size", "thumb_256"])
     assert code == 0
     assert "cpu" in capsys.readouterr().out
-    assert (tmp_path / "out" / "a.jpg").exists()
+    assert (tmp_path / "out" / src.name / "a.jpg").exists()
 
 
 def test_hybrid_backend(tmp_path, gpu_available):
@@ -107,7 +107,7 @@ def test_very_large_image(tmp_path, gpu_available):
     assert rep["processed"] == 1
     from PIL import Image
 
-    with Image.open(tmp_path / "out" / "huge.jpg") as im:
+    with Image.open(tmp_path / "out" / src.name / "huge.jpg") as im:
         assert im.size == (1024, 768)
 
 

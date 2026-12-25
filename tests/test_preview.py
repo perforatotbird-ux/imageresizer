@@ -108,7 +108,7 @@ def test_preview_uses_the_real_pipeline(worker, tmp_path):
                       batch_size=1, queue_depth=2)
     Pipeline(opts, CpuEngine("lanczos3"), "cpu", progress=False,
              files=[source]).run()
-    direct = out / "source.jpg"
+    direct = out / source.parent.name / "source.jpg"
     digest = hashlib.sha256(direct.read_bytes()).hexdigest()
     assert response["jpeg_sha256"] == digest
     assert Path(response["result"]["path"]).is_file()

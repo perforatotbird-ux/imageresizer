@@ -61,6 +61,45 @@ def get_icc_color_space(icc_bytes: bytes) -> str:
     return str(profile.profile.xcolor_space).strip()
 
 
+_ICC_KIND_CACHE: dict[bytes, str] = {}
+
+
+def get_icc_profile_kind(icc_bytes: Optional[bytes]) -> str:
+    """Classify ICC profile into 'srgb', 'display_p3', 'adobe_rgb', or 'other'.
+
+    Untagged images (None or empty) default to 'srgb'. Results are cached by bytes.
+    """
+    if not icc_bytes:
+        return "srgb"
+    if icc_bytes == SRGB_ICC_BYTES:
+        return "srgb"
+    res = _ICC_KIND_CACHE.get(icc_bytes)
+    if res is not None:
+        return res
+    try:
+        profile = ImageCms.getOpenProfile(io.BytesIO(icc_bytes))
+        desc = str(ImageCms.getProfileDescription(profile) or "").strip().lower()
+        model = str(ImageCms.getProfileModel(profile) or "").strip().lower()
+        combined = f"{desc} {model}"
+        if "srgb" in combined or "iec61966" in combined:
+            res = "srgb"
+        elif "display p3" in combined or "p3" in combined:
+            res = "display_p3"
+        elif "adobe rgb" in combined or "adobergb" in combined:
+            res = "adobe_rgb"
+        else:
+            space = str(profile.profile.xcolor_space).strip().upper()
+            if space == "RGB" and "srgb" in str(profile.profile.profile_description or "").lower():
+                res = "srgb"
+            else:
+                res = "other"
+    except Exception:
+        res = "other"
+    if len(_ICC_KIND_CACHE) < 512:
+        _ICC_KIND_CACHE[icc_bytes] = res
+    return res
+
+
 def srgb_to_linear(arr: np.ndarray) -> np.ndarray:
     """Convert sRGB array (uint8 or float32 [0.0..1.0]) to linear float32 [0.0..1.0]."""
     if arr.dtype == np.uint8:
@@ -75,14 +114,21 @@ def srgb_to_linear(arr: np.ndarray) -> np.ndarray:
     ).astype(np.float32)
 
 
-def linear_to_srgb(arr: np.ndarray) -> np.ndarray:
-    """Convert linear float32 [0.0..1.0] to sRGB uint8 [0..255]."""
+def linear_to_srgb(arr: np.ndarray, dither: bool = False) -> np.ndarray:
+    """Convert linear float32 [0.0..1.0] to sRGB uint8 [0..255] with optional TPDF dither."""
     clipped = np.clip(arr, 0.0, 1.0).astype(np.float32)
     low = clipped <= 0.0031308
     out = np.empty_like(clipped, dtype=np.float32)
     out[low] = clipped[low] * 12.92
     out[~low] = 1.055 * np.power(clipped[~low], 1.0 / 2.4) - 0.055
-    return np.clip(np.round(out * 255.0), 0.0, 255.0).astype(np.uint8)
+    val = out * 255.0
+    if dither:
+        # Triangular PDF (TPDF) dither: (u1 + u2 - 1.0) with zero mean E[d] = 0.0
+        # Prevents quantization banding when converting high bit depth/linear to 8-bit sRGB.
+        rng = np.random.default_rng()
+        noise = rng.random(val.shape, dtype=np.float32) + rng.random(val.shape, dtype=np.float32) - 1.0
+        val = val + noise
+    return np.clip(np.round(val), 0.0, 255.0).astype(np.uint8)
 
 
 def premultiply_alpha(rgba_float: np.ndarray) -> np.ndarray:

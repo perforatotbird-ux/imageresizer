@@ -44,8 +44,8 @@ class TestVariants:
         rep = run(src, out)
         assert rep["complete"]
         assert rep["outputs_total"] == 2
-        thumb = out / "thumb" / "a.jpg"
-        web = out / "web" / "a.jpg"
+        thumb = out / "thumb" / src.name / "a.jpg"
+        web = out / "web" / src.name / "a.jpg"
         assert thumb.exists() and web.exists()
         with Image.open(thumb) as im:
             assert im.size == (48, 48)
@@ -74,15 +74,15 @@ class TestVariants:
         state = json.loads((out / ".batchresize-state.json").read_text())
         assert state["entries"]["a.png::thumb"]["variant"] == "thumb"
         assert state["entries"]["a.png::web"]["variant"] == "web"
-        assert (out / "thumb" / "a.jpg").exists() and (out / "web" / "a.jpg").exists()
+        assert (out / "thumb" / src.name / "a.jpg").exists() and (out / "web" / src.name / "a.jpg").exists()
 
     def test_no_single_output_when_variants_present(self, tmp_path):
         src = source(tmp_path)
         out = tmp_path / "out"
         run(src, out)
-        assert not (out / "a.jpg").exists()
-        assert (out / "thumb" / "a.jpg").exists()
-        assert (out / "web" / "a.jpg").exists()
+        assert not (out / src.name / "a.jpg").exists()
+        assert (out / "thumb" / src.name / "a.jpg").exists()
+        assert (out / "web" / src.name / "a.jpg").exists()
 
     def test_partial_failure_preserves_successful_variant(self, tmp_path, monkeypatch):
         src = source(tmp_path)
@@ -100,8 +100,8 @@ class TestVariants:
         assert not rep["complete"]
         assert rep["processed"] == 1
         assert rep["failed"] == 1
-        assert not (out / "thumb" / "a.jpg").exists()
-        assert (out / "web" / "a.jpg").exists()
+        assert not (out / "thumb" / src.name / "a.jpg").exists()
+        assert (out / "web" / src.name / "a.jpg").exists()
 
     def test_cancel_leaves_no_corrupt_files(self, tmp_path):
         src = source(tmp_path)
@@ -111,8 +111,8 @@ class TestVariants:
         rep = run(src, out, cancel_file=cancel_file)
         assert rep["interrupted"] or not rep["complete"]
         assert rep["processed"] == 0
-        assert not (out / "thumb" / "a.jpg").exists()
-        assert not (out / "web" / "a.jpg").exists()
+        assert not (out / "thumb" / src.name / "a.jpg").exists()
+        assert not (out / "web" / src.name / "a.jpg").exists()
 
 
     def test_variant_cover_inherits_crop_anchor(self, tmp_path):
@@ -129,5 +129,5 @@ class TestVariants:
         p = Pipeline(opts, None, "cpu", progress=False)
         rep = p.run()
         assert rep["complete"]
-        square = out / "square" / "tall.jpg"
+        square = out / "square" / src.name / "tall.jpg"
         assert square.exists()

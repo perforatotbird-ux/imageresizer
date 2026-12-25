@@ -84,11 +84,11 @@ def test_fast_jpeg_decode_end_to_end(tmp_path):
     assert rep_fast["fast_jpeg_decode"] is True
 
     # Verify output sizes and visual closeness
-    with Image.open(out_full / "photo.jpg") as im_full:
+    with Image.open(out_full / src_dir.name / "photo.jpg") as im_full:
         assert im_full.size == (200, 150)
         arr_full = np.array(im_full)
 
-    with Image.open(out_fast / "photo.jpg") as im_fast:
+    with Image.open(out_fast / src_dir.name / "photo.jpg") as im_fast:
         assert im_fast.size == (200, 150)
         arr_fast = np.array(im_fast)
 
@@ -114,7 +114,7 @@ def test_fast_jpeg_decode_safe_for_png_and_cms(tmp_path):
     )
     rep = Pipeline(opts, CpuEngine("lanczos3"), "cpu", progress=False).run()
     assert rep["processed"] == 1
-    assert (out_dir / "sample.jpg").exists()
+    assert (out_dir / src_dir.name / "sample.jpg").exists()
 
 
 def test_report_observability_fields(tmp_path):

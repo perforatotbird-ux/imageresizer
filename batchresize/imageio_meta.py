@@ -44,7 +44,10 @@ def read_source_meta(data: bytes) -> SourceMeta:
             orientation = int(exif_obj.get(ORIENTATION_TAG, 1) or 1)
             if orientation not in range(1, 9):
                 orientation = 1
-            if len(exif_obj):
+            raw_exif = im.info.get("exif")
+            if raw_exif and isinstance(raw_exif, bytes) and len(raw_exif) > 0:
+                exif = raw_exif
+            elif len(exif_obj):
                 exif = exif_obj.tobytes()
         except Exception as exc:
             raise ValueError("cannot parse source EXIF safely") from exc
@@ -133,6 +136,72 @@ DATETIME_EXIF_TAGS = {
 }
 
 
+def _normalize_piexif_dict(ex: dict) -> None:
+    """Ensure tag values match piexif expected types for known problematic tags."""
+    exif_ifd = ex.get("Exif")
+    if isinstance(exif_ifd, dict):
+        for tag in (41728, 41729):  # FileSource, SceneType (UNDEFINED / bytes)
+            val = exif_ifd.get(tag)
+            if isinstance(val, int):
+                exif_ifd[tag] = bytes([val])
+            elif isinstance(val, (tuple, list)):
+                exif_ifd[tag] = bytes(val)
+        val = exif_ifd.get(37121)  # ComponentsConfiguration (UNDEFINED / bytes)
+        if isinstance(val, (tuple, list)):
+            exif_ifd[37121] = bytes(val)
+        elif isinstance(val, int):
+            exif_ifd[37121] = bytes([val])
+
+
+def _safe_dump_piexif(ex: dict) -> bytes:
+    """Dump EXIF dictionary with type normalization and offending tag removal on error."""
+    import piexif
+    import re
+    _normalize_piexif_dict(ex)
+    for _ in range(50):
+        try:
+            return piexif.dump(ex)
+        except KeyError as exc:
+            key = exc.args[0] if exc.args else None
+            removed = False
+            for ifd in ("0th", "Exif", "GPS", "Interop", "1st"):
+                if ifd in ex and isinstance(ex[ifd], dict) and key in ex[ifd]:
+                    del ex[ifd][key]
+                    removed = True
+            if not removed:
+                break
+        except ValueError as exc:
+            msg = str(exc)
+            m = re.search(r"(\d+)\s+in\s+([A-Za-z0-9]+)\s+IFD", msg)
+            if m:
+                tag = int(m.group(1))
+                ifd = m.group(2)
+                if ifd in ex and isinstance(ex[ifd], dict) and tag in ex[ifd]:
+                    del ex[ifd][tag]
+                    continue
+            break
+        except Exception:
+            break
+    try:
+        return piexif.dump(ex)
+    except Exception:
+        minimal_ex = {
+            "0th": {ORIENTATION_TAG: 1},
+            "Exif": {},
+            "GPS": {},
+            "Interop": {},
+            "1st": {},
+            "thumbnail": None,
+        }
+        for dim_tag in (256, 257):
+            if dim_tag in ex.get("0th", {}):
+                minimal_ex["0th"][dim_tag] = ex["0th"][dim_tag]
+        for dim_tag in (40962, 40963):
+            if dim_tag in ex.get("Exif", {}):
+                minimal_ex["Exif"][dim_tag] = ex["Exif"][dim_tag]
+        return piexif.dump(minimal_ex)
+
+
 def clean_exif(
     exif_bytes: bytes,
     dimensions=None,
@@ -175,7 +244,7 @@ def clean_exif(
             for tag in DATETIME_EXIF_TAGS:
                 exif_ifd.pop(tag, None)
 
-    blob = piexif.dump(ex)
+    blob = _safe_dump_piexif(ex)
     return blob[6:] if blob.startswith(b"Exif\x00\x00") else blob
 
 

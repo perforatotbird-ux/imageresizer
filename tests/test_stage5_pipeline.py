@@ -48,7 +48,7 @@ def test_cli_strip_personal_data_e2e(tmp_path):
     ])
     assert code == 0
 
-    out_file = dst / "test_gps.jpg"
+    out_file = dst / src.name / "test_gps.jpg"
     assert out_file.is_file()
     verify_metadata_sanitized(out_file.read_bytes(), keep_datetime=False)
 
@@ -75,7 +75,7 @@ def test_cli_strip_personal_keep_datetime_e2e(tmp_path):
     ])
     assert code == 0
 
-    out_file = dst / "test_gps.jpg"
+    out_file = dst / src.name / "test_gps.jpg"
     assert out_file.is_file()
     verify_metadata_sanitized(out_file.read_bytes(), keep_datetime=True)
 
@@ -102,7 +102,7 @@ def test_cli_web_srgb_policy_embeds_profile(tmp_path):
     ])
     assert code == 0
 
-    out_file = dst / "plain.jpg"
+    out_file = dst / src.name / "plain.jpg"
     assert out_file.is_file()
     with Image.open(out_file) as im:
         assert "icc_profile" in im.info
@@ -132,7 +132,7 @@ def test_cli_linear_light_transparent_png(tmp_path):
     ])
     assert code == 0
 
-    out_file = dst / "trans.jpg"
+    out_file = dst / src.name / "trans.jpg"
     assert out_file.is_file()
     with Image.open(out_file) as rendered:
         rgb = rendered.convert("RGB")
@@ -198,4 +198,4 @@ def test_resume_cache_invalidates_on_color_and_metadata_change(tmp_path):
     ])
     report3 = json.loads((dst / "report.json").read_text(encoding="utf-8"))
     assert report3["processed"] == 1
-    verify_metadata_sanitized((dst / "photo.jpg").read_bytes(), keep_datetime=False)
+    verify_metadata_sanitized((dst / src.name / "photo.jpg").read_bytes(), keep_datetime=False)

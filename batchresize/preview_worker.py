@@ -22,6 +22,9 @@ import sys
 import tempfile
 import time
 import traceback
+import warnings
+
+warnings.filterwarnings("ignore", message=r".*CUDA path could not be detected.*", category=UserWarning)
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -154,6 +157,7 @@ class PreviewService:
                 fsync=False,
                 profile_cuda=False,
                 sharpen=params.get("sharpen"),
+                enhancements=params.get("enhancements"),
                 color_policy=str(params.get("color_policy", "preserve_rgb")),
                 linear_light=bool(params.get("linear_light", False)),
                 strip_personal_data=bool(params.get("strip_personal_data", False)),

@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -140,6 +140,39 @@ def _validate_sharpen(value) -> dict:
     return cfg.to_dict()
 
 
+def _validate_enhancements(value) -> dict:
+    from .enhancements import EnhanceConfig, parse_enhancements, EnhancementError
+    if value is None:
+        return EnhanceConfig().to_dict()
+    if isinstance(value, str):
+        value = {"preset": value}
+    data = _mapping(value, "enhancements", {
+        "preset", "dither", "chroma_denoise_preset", "chroma_denoise_radius",
+        "clarity_preset", "clarity_amount", "vibrance_amount", "auto_levels",
+        "auto_levels_clip", "chroma_denoise", "clarity", "vibrance",
+    })
+    try:
+        if "chroma_denoise" in data or "clarity" in data or "vibrance" in data or "auto_levels" in data:
+            cd = data.get("chroma_denoise", {})
+            cl = data.get("clarity", {})
+            vb = data.get("vibrance", {})
+            al = data.get("auto_levels", {})
+            cfg = parse_enhancements(
+                preset=data.get("preset"),
+                dither=data.get("dither", True),
+                chroma_denoise_radius=cd.get("radius") if isinstance(cd, dict) and cd.get("enabled") else None,
+                clarity_amount=cl.get("amount") if isinstance(cl, dict) and cl.get("enabled") else None,
+                vibrance_amount=vb.get("amount") if isinstance(vb, dict) and vb.get("enabled") else None,
+                auto_levels=al.get("enabled") if isinstance(al, dict) else None,
+                auto_levels_clip=al.get("clip_percent") if isinstance(al, dict) else None,
+            )
+        else:
+            cfg = parse_enhancements(**data)
+    except (EnhancementError, TypeError, ValueError) as exc:
+        _fail("enhancements", str(exc))
+    return cfg.to_dict()
+
+
 def _validate_colour(value) -> dict:
     data = _mapping(value, "color", {"policy", "linear_light"})
     policy = data.get("policy", "preserve")
@@ -220,7 +253,7 @@ def parse_profile(data: dict, *, builtin: bool = False) -> "Profile":
     data = migrate_profile(data)
     _mapping(data, "profile",
              {"schema_version", "id", "name", "description", "size", "fit",
-              "filter", "sharpen", "color", "format", "jpeg", "metadata",
+              "filter", "sharpen", "enhancements", "color", "format", "jpeg", "metadata",
               "variants"})
     profile_id = _text(data.get("id"), "id", maximum=64)
     if not PROFILE_ID_RE.fullmatch(profile_id):
@@ -249,6 +282,7 @@ def parse_profile(data: dict, *, builtin: bool = False) -> "Profile":
         fit=_validate_fit(data.get("fit", {"mode": "contain"})),
         filter=filter_name,
         sharpen=_validate_sharpen(data.get("sharpen", {"enabled": False})),
+        enhancements=_validate_enhancements(data["enhancements"]) if "enhancements" in data else {},
         color=_validate_colour(data.get("color", {"policy": "preserve"})),
         format=output_format,
         jpeg=_validate_jpeg(data["jpeg"]),
@@ -273,6 +307,7 @@ class Profile:
     jpeg: dict
     metadata: dict
     variants: tuple[dict, ...] = ()
+    enhancements: dict = field(default_factory=dict)
     builtin: bool = False
 
     @property
@@ -355,6 +390,8 @@ class Profile:
             "metadata": copy.deepcopy(self.metadata),
             "variants": copy.deepcopy(list(self.variants)),
         }
+        if self.enhancements:
+            data["enhancements"] = copy.deepcopy(self.enhancements)
         return data
 
 
@@ -544,13 +581,14 @@ def build_profile(name: str, *, size: dict, mode: str, allow_upscale: bool,
                   description: str = "", variants=(),
                   crop_position: str = "center",
                   sharpen: Any = None,
+                  enhancements: Any = None,
                   color_policy: str = "preserve_rgb",
                   linear_light: bool = False,
                   strip_personal: bool = False,
                   keep_datetime: bool = False) -> Profile:
     from .sharpen import parse_sharpen
     sharpen_dict = parse_sharpen(sharpen).to_dict() if sharpen is not None else {"enabled": False, "amount": 0.0}
-    return parse_profile({
+    data = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": profile_id or _slug(name),
         "name": name,
@@ -569,7 +607,10 @@ def build_profile(name: str, *, size: dict, mode: str, allow_upscale: bool,
                      "strip_personal": strip_personal,
                      "keep_datetime": keep_datetime},
         "variants": list(variants),
-    })
+    }
+    if enhancements is not None:
+        data["enhancements"] = _validate_enhancements(enhancements)
+    return parse_profile(data)
 
 
 def find_profile(profiles: Iterable[Profile], key: str) -> Profile | None:

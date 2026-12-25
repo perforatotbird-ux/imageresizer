@@ -1,5 +1,7 @@
 > Исторический аудит исходного commit f4f0782de06aaec63d44486e711cbc8dde349e80.
 > Его находки не описывают исправленное дерево: см. FIX_REPORT.md и UI_DESIGN_REPORT.md.
+> Актуальные статусы находок (IR-01…IR-26) — в FIX_REPORT.md; статусы AUD-001…AUD-009 —
+> в AUDIT_FINDINGS.json и AUDIT_REPORT_CURRENT.md.
 
 # AUDIT_REPORT — imageresizer
 

@@ -23,9 +23,9 @@ def test_contain_dimensions(tmp_path, sample_tree, backend):
     assert code == 0
     assert rep["processed"] == 3
     # smaller than the box -> untouched by default
-    with Image.open(out / "top.jpg") as im:
+    with Image.open(out / sample_tree.name / "top.jpg") as im:
         assert im.size == (400, 300)
-    with Image.open(out / "a" / "mid.jpg") as im:
+    with Image.open(out / sample_tree.name / "a" / "mid.jpg") as im:
         assert im.size == (300, 400)
 
 
@@ -33,16 +33,16 @@ def test_contain_dimensions_with_upscale(tmp_path, sample_tree, backend):
     out = tmp_path / "out"
     run_cli(sample_tree, out, "--size", "web_1024", "--allow-upscale",
             "--backend", backend)
-    with Image.open(out / "top.jpg") as im:
+    with Image.open(out / sample_tree.name / "top.jpg") as im:
         assert im.size == (1024, 768)
-    with Image.open(out / "a" / "mid.jpg") as im:
+    with Image.open(out / sample_tree.name / "a" / "mid.jpg") as im:
         assert im.size == (768, 1024)
 
 
 def test_no_upscale_by_default(tmp_path, sample_tree, backend):
     out = tmp_path / "out"
     run_cli(sample_tree, out, "--size", "large_1600", "--backend", backend)
-    with Image.open(out / "a" / "b" / "deep.jpg") as im:
+    with Image.open(out / sample_tree.name / "a" / "b" / "deep.jpg") as im:
         assert im.size == (256, 256)
 
 
@@ -50,7 +50,7 @@ def test_allow_upscale(tmp_path, sample_tree, backend):
     out = tmp_path / "out"
     run_cli(sample_tree, out, "--size", "small_512", "--allow-upscale",
             "--backend", backend)
-    with Image.open(out / "a" / "b" / "deep.jpg") as im:
+    with Image.open(out / sample_tree.name / "a" / "b" / "deep.jpg") as im:
         assert im.size == (512, 512)
 
 
@@ -62,8 +62,8 @@ def test_structure_and_extension_preserved(tmp_path, backend):
     out = tmp_path / "resized"
     code, rep = run_cli(src, out, "--size", "thumb_256", "--backend", backend)
     assert code == 0
-    assert (out / "x" / "y" / "photo.jpg").exists()
-    assert (out / "x" / "pic.jpg").exists()
+    assert (out / src.name / "x" / "y" / "photo.jpg").exists()
+    assert (out / src.name / "x" / "pic.jpg").exists()
     assert not list(out.rglob("*.png"))
     assert not list(out.rglob("*.bmp"))
 
@@ -83,7 +83,7 @@ def test_cover_is_exact_and_centered(tmp_path, backend):
                       "--height", "200", "--mode", "cover", "--quality",
                       "very_high", "--backend", backend)
     assert code == 0
-    arr = read_rgb(out / "wide.jpg")
+    arr = read_rgb(out / src.name / "wide.jpg")
     assert arr.shape[:2] == (200, 200)
     centre = arr[80:120, 80:120].reshape(-1, 3).mean(axis=0)
     assert centre[1] > 180 and centre[0] < 80, centre
@@ -97,7 +97,7 @@ def test_contain_matches_reference(tmp_path, backend):
     run_cli(src, out, "--size", "small_512", "--quality", "very_high",
             "--backend", backend)
     ref = pil_reference((src / "p.jpg").read_bytes(), 512, 512, "contain")
-    got = read_rgb(out / "p.jpg")
+    got = read_rgb(out / src.name / "p.jpg")
     assert got.shape == ref.shape
     assert psnr(got, ref) > 28
 
@@ -110,7 +110,7 @@ def test_cover_matches_reference(tmp_path, backend):
     run_cli(src, out, "--size", "custom", "--width", "300", "--height", "300",
             "--mode", "cover", "--quality", "very_high", "--backend", backend)
     ref = pil_reference((src / "p.jpg").read_bytes(), 300, 300, "cover")
-    got = read_rgb(out / "p.jpg")
+    got = read_rgb(out / src.name / "p.jpg")
     assert got.shape == ref.shape
     assert psnr(got, ref) > 27
 
@@ -124,10 +124,10 @@ def test_name_collision_does_not_overwrite(tmp_path, backend):
     out = tmp_path / "out"
     code, rep = run_cli(src, out, "--size", "small_512", "--backend", backend)
     assert code == 0
-    files = sorted(p.name for p in out.glob("*.jpg"))
+    files = sorted(p.name for p in (out / src.name).glob("*.jpg"))
     assert files == ["photo.jpg", "photo__2.jpg"]
-    a = read_rgb(out / "photo.jpg")
-    b = read_rgb(out / "photo__2.jpg")
+    a = read_rgb(out / src.name / "photo.jpg")
+    b = read_rgb(out / src.name / "photo__2.jpg")
     assert psnr(a, b) < 30, "the two sources must not have collapsed into one result"
 
 
@@ -143,13 +143,13 @@ def test_corrupt_files_are_skipped(tmp_path, backend):
     assert rep["processed"] == 1
     assert rep["failed"] == 2
     assert code == 1
-    assert (out / "good.jpg").exists()
+    assert (out / src.name / "good.jpg").exists()
 
 
 def test_skip_existing(tmp_path, sample_tree, backend):
     out = tmp_path / "out"
     run_cli(sample_tree, out, "--size", "thumb_256", "--backend", backend)
-    target = out / "top.jpg"
+    target = out / sample_tree.name / "top.jpg"
     mtime = target.stat().st_mtime_ns
     code, rep = run_cli(sample_tree, out, "--size", "thumb_256",
                         "--skip-existing", "--backend", backend)
@@ -161,7 +161,7 @@ def test_skip_existing(tmp_path, sample_tree, backend):
 def test_overwrite(tmp_path, sample_tree, backend):
     out = tmp_path / "out"
     run_cli(sample_tree, out, "--size", "thumb_256", "--backend", backend)
-    target = out / "top.jpg"
+    target = out / sample_tree.name / "top.jpg"
     target.write_bytes(b"stale")
     code, rep = run_cli(sample_tree, out, "--size", "thumb_256",
                         "--skip-existing", "--overwrite", "--backend", backend)
@@ -193,7 +193,7 @@ def test_quality_presets_change_size(tmp_path, backend):
         out = tmp_path / f"out_{preset}"
         run_cli(src, out, "--size", "small_512", "--quality", preset,
                 "--backend", backend)
-        sizes[preset] = (out / "p.jpg").stat().st_size
+        sizes[preset] = (out / src.name / "p.jpg").stat().st_size
     assert sizes["compact"] < sizes["high"] < sizes["very_high"]
 
 
@@ -207,7 +207,7 @@ def test_subsampling_changes_size(tmp_path, backend):
             "--subsampling", "420", "--backend", backend)
     run_cli(src, out444, "--size", "small_512", "--quality", "high",
             "--subsampling", "444", "--backend", backend)
-    assert (out420 / "p.jpg").stat().st_size < (out444 / "p.jpg").stat().st_size
+    assert (out420 / src.name / "p.jpg").stat().st_size < (out444 / src.name / "p.jpg").stat().st_size
 
 
 def test_exif_orientation_all_eight(tmp_path, backend):
@@ -223,10 +223,10 @@ def test_exif_orientation_all_eight(tmp_path, backend):
     assert rep["processed"] == 8
     for o in range(1, 9):
         ref = pil_reference((src / f"o{o}.jpg").read_bytes(), 400, 300, "contain")
-        got = read_rgb(out / f"o{o}.jpg")
+        got = read_rgb(out / src.name / f"o{o}.jpg")
         assert got.shape == ref.shape, f"orientation {o}: {got.shape} vs {ref.shape}"
         assert psnr(got, ref) > 28, f"orientation {o} psnr too low"
-        with Image.open(out / f"o{o}.jpg") as im:
+        with Image.open(out / src.name / f"o{o}.jpg") as im:
             assert im.getexif().get(0x0112) == 1
 
 
@@ -241,14 +241,14 @@ def test_exif_and_icc_kept_or_dropped(tmp_path, backend):
 
     out = tmp_path / "keep"
     run_cli(src, out, "--size", "thumb_256", "--backend", backend)
-    with Image.open(out / "p.jpg") as im:
+    with Image.open(out / src.name / "p.jpg") as im:
         assert im.getexif().get(0x0131) == "kept-software"
         assert len(im.info.get("icc_profile", b"")) == 32
 
     out2 = tmp_path / "drop"
     run_cli(src, out2, "--size", "thumb_256", "--no-exif", "--no-icc",
             "--backend", backend)
-    with Image.open(out2 / "p.jpg") as im:
+    with Image.open(out2 / src.name / "p.jpg") as im:
         assert im.getexif().get(0x0131) is None
         assert "icc_profile" not in im.info
 
@@ -266,7 +266,7 @@ def test_alpha_flattened_to_background(tmp_path, backend):
                         "--height", "200", "--bg-color", "#FFFF00",
                         "--quality", "very_high", "--backend", backend)
     assert rep["processed"] == 1
-    arr = read_rgb(out / "alpha.jpg")
+    arr = read_rgb(out / src.name / "alpha.jpg")
     bg = arr[20, 20].astype(int)                       # transparent -> yellow
     assert abs(bg[0] - 255) <= 4 and abs(bg[1] - 255) <= 4 and bg[2] <= 4, bg
     assert arr[20, 180][2] > 200                       # opaque blue kept
@@ -292,8 +292,8 @@ def test_gpu_cpu_outputs_are_close(tmp_path, gpu_available):
             "--backend", "gpu")
     run_cli(src, out_cpu, "--size", "small_512", "--quality", "high",
             "--backend", "cpu")
-    a = read_rgb(out_gpu / "p.jpg")
-    b = read_rgb(out_cpu / "p.jpg")
+    a = read_rgb(out_gpu / src.name / "p.jpg")
+    b = read_rgb(out_cpu / src.name / "p.jpg")
     assert a.shape == b.shape
     assert psnr(a, b) > 27
 

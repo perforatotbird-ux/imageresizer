@@ -50,7 +50,7 @@ class TestPadModePipeline:
         assert report["complete"] is True
         assert report["mode"] == "pad"
 
-        out_file = out_dir / "wide.jpg"
+        out_file = out_dir / src_dir.name / "wide.jpg"
         assert out_file.exists()
         with Image.open(out_file) as im:
             assert im.size == (100, 100)
@@ -112,7 +112,7 @@ class TestCropAnchorsAndFocusPipeline:
         Pipeline(opts_top, CpuEngine(), "cpu", progress=False).run()
         Pipeline(opts_bot, CpuEngine(), "cpu", progress=False).run()
 
-        with Image.open(out_top / "grad.jpg") as im_t, Image.open(out_bot / "grad.jpg") as im_b:
+        with Image.open(out_top / src_dir.name / "grad.jpg") as im_t, Image.open(out_bot / src_dir.name / "grad.jpg") as im_b:
             arr_t = np.asarray(im_t)
             arr_b = np.asarray(im_b)
             # Top anchor should have lower average brightness than bottom anchor
@@ -139,7 +139,7 @@ class TestCropAnchorsAndFocusPipeline:
         Pipeline(opts_f1, CpuEngine(), "cpu", progress=False).run()
         Pipeline(opts_f2, CpuEngine(), "cpu", progress=False).run()
 
-        with Image.open(out_f1 / "grad.jpg") as im1, Image.open(out_f2 / "grad.jpg") as im2:
+        with Image.open(out_f1 / src_dir.name / "grad.jpg") as im1, Image.open(out_f2 / src_dir.name / "grad.jpg") as im2:
             arr1 = np.asarray(im1)
             arr2 = np.asarray(im2)
             assert arr1.mean() < arr2.mean()
@@ -160,7 +160,7 @@ class TestSizeLimitPipeline:
             max_w=400, max_h=300, quality=90, workers=1
         )
         rep_base = Pipeline(opts_base, CpuEngine(), "cpu", progress=False).run()
-        base_size = (out_dir / "base/photo.jpg").stat().st_size
+        base_size = (out_dir / "base" / src_dir.name / "photo.jpg").stat().st_size
 
         # Request a limit of half the baseline size
         target_limit = base_size // 2
@@ -172,7 +172,7 @@ class TestSizeLimitPipeline:
         rep_limited = Pipeline(opts_limited, CpuEngine(), "cpu", progress=False).run()
 
         assert rep_limited["target_size_achieved"] is True
-        out_file = out_dir / "limited/photo.jpg"
+        out_file = out_dir / "limited" / src_dir.name / "photo.jpg"
         actual_size = out_file.stat().st_size
         assert actual_size <= target_limit
 
@@ -183,6 +183,30 @@ class TestSizeLimitPipeline:
         assert entry["target_size_achieved"] is True
         assert "actual_quality" in entry
         assert entry["actual_quality"] < 90
+
+    def test_source_quality_with_target_file_size_limit(self, tmp_path):
+        from batchresize.source_quality import QUALITY_SOURCE
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        out_dir = tmp_path / "out"
+
+        img_path = src_dir / "large.jpg"
+        rng = np.random.RandomState(42)
+        arr = rng.randint(0, 256, (400, 400, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(img_path, "JPEG", quality=95)
+        orig_size = img_path.stat().st_size
+
+        target_limit = orig_size // 2
+        opts = RunOptions(
+            input_dir=src_dir, output_dir=out_dir,
+            max_w=400, max_h=400, quality=QUALITY_SOURCE, min_quality=30,
+            max_file_size=target_limit, workers=1
+        )
+        rep = Pipeline(opts, CpuEngine(), "cpu", progress=False).run()
+        assert rep["target_size_achieved"] is True
+        out_file = out_dir / src_dir.name / "large.jpg"
+        assert out_file.exists()
+        assert out_file.stat().st_size <= target_limit
 
     def test_unreachable_limit_emits_warning_preserves_dimensions(self, tmp_path):
         src_dir = tmp_path / "src"
@@ -203,7 +227,7 @@ class TestSizeLimitPipeline:
 
         assert report["target_size_achieved"] is False
         assert any("unreachable" in w for w in report["warnings"])
-        out_file = out_dir / "photo.jpg"
+        out_file = out_dir / src_dir.name / "photo.jpg"
         assert out_file.exists()
         with Image.open(out_file) as im:
             # Resolution preserved
@@ -227,7 +251,7 @@ class TestSizeLimitPipeline:
         report = Pipeline(opts, CpuEngine(), "cpu", progress=False).run()
 
         assert report["target_size_achieved"] is True
-        out_file = out_dir / "photo.jpg"
+        out_file = out_dir / src_dir.name / "photo.jpg"
         assert out_file.stat().st_size <= 3000
         with Image.open(out_file) as im:
             # Verified downscaled resolution

@@ -210,8 +210,8 @@ No GUI startup or preview timing claim is made.
 - Parent-process RSS sampling in the temporary driver was unreliable
   (~3.4 MB); memory figures use the in-child `PeakWorkingSetSize`.
 - The GPU has no hardware JPEG decoder.
-- Original audit defects AUD-001/AUD-002/AUD-003 are outside this
-  performance audit and remain open.
+- Original audit defects AUD-001 and AUD-002 were fixed before this
+  performance audit; AUD-003 was retracted as a false positive. None is open.
 
 ## 9. Recommendation
 

@@ -97,7 +97,8 @@ class PreviewClient:
             self.events.put((self.name, {"kind": "dead",
                 "error": f"интерпретатор не найден: {self.python}"}))
             return False
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                   PYTHONWARNINGS="ignore:CUDA path could not be detected")
         try:
             self._proc = subprocess.Popen(
                 [str(self.python), "-u", "-m", "batchresize.preview_worker",
@@ -156,6 +157,12 @@ class PreviewClient:
         for line in proc.stderr:
             text = line.rstrip()
             if text:
+                if ("CUDA path could not be detected" in text or
+                        "cuDevicePrimaryCtxRelease failed" in text or
+                        "[nvjpeg_lossless_decoder]" in text or
+                        "Failed to load nvjpeg2k" in text or
+                        "Failed to load nvtiff" in text):
+                    continue
                 self.events.put((self.name, {"kind": "log", "text": text}))
 
     # -- requests ----------------------------------------------------------

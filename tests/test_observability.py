@@ -109,3 +109,27 @@ def test_cuda_timer_mock_stream():
     timer.start()
     elapsed = timer.stop()
     assert elapsed == 12.34
+
+
+def test_compute_image_metrics_gpu():
+    try:
+        import cupy as cp
+        if not cp.cuda.is_available():
+            pytest.skip("CUDA not available")
+    except Exception:
+        pytest.skip("CuPy not installed")
+
+    img_a = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
+    img_b = np.clip(img_a.astype(int) + 2, 0, 255).astype(np.uint8)
+
+    # CPU metrics
+    res_cpu = compute_image_metrics(img_a, img_b)
+
+    # GPU metrics
+    ga = cp.asarray(img_a)
+    gb = cp.asarray(img_b)
+    res_gpu = compute_image_metrics(ga, gb)
+
+    assert abs(res_cpu["mae"] - res_gpu["mae"]) < 1e-3
+    assert abs(res_cpu["mse"] - res_gpu["mse"]) < 1e-3
+    assert abs(res_cpu["psnr_db"] - res_gpu["psnr_db"]) < 0.1

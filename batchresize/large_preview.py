@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from .preview import PreviewClient, preview_summary
+from .ui_view import PillButton
 
 ZOOM_STEPS = (0.05, 0.1, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75,
               1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
@@ -36,6 +37,8 @@ class LargePreviewWindow:
             app._events, name="preview-large")
         self._request_id = 0
         self._after = None
+        self._draw_after = None
+        self._last_box = None
         self._paused = False
         self._closed = False
         self._zoom = None
@@ -55,17 +58,23 @@ class LargePreviewWindow:
     def _build(self) -> None:
         toolbar = ttk.Frame(self.win, padding=(10, 8))
         toolbar.pack(fill="x")
-        ttk.Button(toolbar, text="−", width=3,
-                   command=lambda: self.zoom_by(-1)).pack(side="left")
+        self._pill_buttons = []
+
+        def add_button(text, command, width=None, padx=0):
+            kwargs = {"text": text, "command": command}
+            if width is not None:
+                kwargs["width"] = width
+            btn = PillButton(toolbar, **kwargs)
+            btn.pack(side="left", padx=padx)
+            self._pill_buttons.append(btn)
+
+        add_button("−", lambda: self.zoom_by(-1), width=3)
         ttk.Label(toolbar, textvariable=self.zoom_var, width=10,
                   anchor="center").pack(side="left", padx=4)
-        ttk.Button(toolbar, text="+", width=3,
-                   command=lambda: self.zoom_by(1)).pack(side="left")
-        ttk.Button(toolbar, text="Вписать",
-                   command=self.fit).pack(side="left", padx=(12, 0))
-        ttk.Button(toolbar, text="100%",
-                   command=self.actual).pack(side="left", padx=(6, 0))
-        ttk.Label(toolbar, text="Колесо мыши — зум, перетаскивание — панорама",
+        add_button("+", lambda: self.zoom_by(1), width=3)
+        add_button("Вписать", self.fit, padx=(12, 0))
+        add_button("100%", self.actual, padx=(6, 0))
+        ttk.Label(toolbar, text="Колесо — зум · внутри рамки — панорама · разделитель между рамками — перетаскивание мышью",
                   style="Muted.TLabel").pack(side="left", padx=(18, 0))
         ttk.Label(toolbar, textvariable=self.status_var,
                   style="Muted.TLabel").pack(side="right")
@@ -75,14 +84,17 @@ class LargePreviewWindow:
         body = ttk.Frame(self.win, padding=(8, 0, 8, 8))
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
+
+        self.panes = tk.PanedWindow(
+            body, orient="horizontal", sashwidth=10, sashpad=0,
+            sashrelief="flat", bd=0, bg="#CBD5E3", opaque=False)
+        self.panes.grid(row=0, column=0, sticky="nsew")
 
         for column, (key, title) in enumerate(
                 (("original", "Оригинал"), ("result", "Результат"))):
-            pane = ttk.Frame(body)
-            pane.grid(row=0, column=column, sticky="nsew",
-                      padx=(0, 6) if column == 0 else (6, 0))
+            pane = ttk.Frame(self.panes)
+            self.panes.add(pane, minsize=200, stretch="always")
             pane.columnconfigure(0, weight=1)
             pane.rowconfigure(1, weight=1)
             ttk.Label(pane, text=title, style="Eyebrow.TLabel").grid(
@@ -108,6 +120,25 @@ class LargePreviewWindow:
             canvas.bind("<Button-4>", lambda _event: self.zoom_by(1))
             canvas.bind("<Button-5>", lambda _event: self.zoom_by(-1))
             self._canvases[key] = canvas
+
+    def apply_palette(self, p: dict) -> None:
+        """Match the window and splitters to the application's color theme."""
+        if self._closed:
+            return
+        try:
+            self.win._root()._ui_palette = p
+        except tk.TclError:
+            pass
+        self.win.configure(background=p['bg'])
+        self.panes.configure(bg=p['sash_bg'])
+        for btn in self._pill_buttons:
+            try:
+                btn.apply_palette()
+            except tk.TclError:
+                pass
+        for canvas in self._canvases.values():
+            canvas.configure(background=p['preview_bg'], highlightbackground=p['preview_border'])
+        self._draw_all()
 
     # -- zoom state ---------------------------------------------------------
     def _current_zoom(self) -> float:
@@ -187,9 +218,10 @@ class LargePreviewWindow:
             self._after = None
 
     def _box(self) -> tuple[int, int]:
-        canvas = self._canvases["original"]
-        width = max(80, canvas.winfo_width())
-        height = max(80, canvas.winfo_height())
+        widths = [c.winfo_width() for c in self._canvases.values()]
+        heights = [c.winfo_height() for c in self._canvases.values()]
+        width = max([80, *widths])
+        height = max([80, *heights])
         if width < 120 or height < 120:
             return 560, 680
         return width, height
@@ -340,10 +372,23 @@ class LargePreviewWindow:
             self._schedule_request(1)
 
     def _on_configure(self, _event=None) -> None:
+        # Coalesce geometry events; avoid spawning a worker render on every event.
+        if self._closed or self._draw_after is not None:
+            return
+        self._draw_after = self.win.after_idle(self._on_configure_idle)
+
+    def _on_configure_idle(self) -> None:
+        self._draw_after = None
+        if self._closed:
+            return
+        box = self._box()
+        prev = self._last_box
+        self._last_box = box
         if self._data is not None:
             self._draw_all()
-        if self._data is not None and self._after is None:
-            self.schedule()
+            if prev is not None and self._after is None and (
+                    abs(box[0] - prev[0]) > 12 or abs(box[1] - prev[1]) > 12):
+                self.schedule()
 
     # -- lifecycle ----------------------------------------------------------
     def show(self) -> None:
@@ -373,6 +418,12 @@ class LargePreviewWindow:
             return
         self._closed = True
         self._cancel_after()
+        if self._draw_after is not None:
+            try:
+                self.win.after_cancel(self._draw_after)
+            except tk.TclError:
+                pass
+            self._draw_after = None
         self._client.close()
         try:
             self._temp.cleanup()

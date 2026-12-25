@@ -177,6 +177,7 @@ not part of the repository.
   about CPU vs GPU time are based on stage timers, microbenchmarks and
   controlled A/B runs, not on call-stack samples.
 - The 48/96-file subsets contain five smaller images; see section 2.
-- The original correctness audit's known defects AUD-001 (report path
-  labels), AUD-002 (stale lock file) and AUD-003 (Mitchell constant) are
-  outside this performance baseline and remain unchanged.
+- The original correctness audit's AUD-001 (report path labels) and AUD-002
+  (stale lock file) were fixed after this baseline; AUD-003 (Mitchell
+  constant) was retracted as a false positive. These findings are outside the
+  performance baseline; see `AUDIT_REPORT_CURRENT.md` for their resolution.

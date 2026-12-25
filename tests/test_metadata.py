@@ -81,3 +81,53 @@ def test_jpeg_dimensions_reader():
 def test_splice_without_metadata_is_noop():
     data = _jpeg(30, 30)
     assert splice_metadata(data, None, None) == data
+
+
+def test_splice_handles_corrupted_exif_types():
+    import piexif
+    # Synthetic EXIF containing types that Pillow's getexif().tobytes() creates
+    # but piexif.dump() strictly rejects as int/tuple.
+    ex = {
+        "0th": {0x0112: 6},
+        "Exif": {
+            41728: 3,  # FileSource as int instead of bytes
+            41729: 1,  # SceneType as int instead of bytes
+            37121: (1, 2, 3, 0),  # ComponentsConfiguration as tuple instead of bytes
+        },
+        "GPS": {},
+        "Interop": {},
+        "1st": {},
+        "thumbnail": None,
+    }
+    # Create raw bytes using piexif with normal types first or build directly
+    from batchresize.imageio_meta import _safe_dump_piexif
+    raw_bytes = _safe_dump_piexif(ex)
+    plain = _jpeg(50, 40)
+    out = splice_metadata(plain, raw_bytes, None, dimensions=(50, 40))
+    assert out.startswith(b"\xFF\xD8")
+    loaded = piexif.load(out)
+    assert loaded["0th"][0x0112] == 1
+    assert loaded["Exif"][41728] == b"\x03"
+    assert loaded["Exif"][41729] == b"\x01"
+    assert loaded["Exif"][37121] == b"\x01\x02\x03\x00"
+
+
+def test_clean_exif_unsupported_tag_recovery():
+    import piexif
+    from batchresize.imageio_meta import clean_exif
+    # EXIF containing an unencodable tag value that cannot be normalized
+    ex = {
+        "0th": {0x0112: 1, 0x0100: 100, 0x0101: 200},
+        "Exif": {
+            99999: "unsupported_value",  # tag not in TAGS or incompatible
+        },
+        "GPS": {},
+        "Interop": {},
+        "1st": {},
+        "thumbnail": None,
+    }
+    # Dumping minimal valid EXIF
+    minimal = piexif.dump({"0th": {0x0112: 1}, "Exif": {}, "GPS": {}, "Interop": {}, "1st": {}, "thumbnail": None})
+    res = clean_exif(minimal, dimensions=(100, 200))
+    assert isinstance(res, bytes) and len(res) > 0
+

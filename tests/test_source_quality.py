@@ -80,9 +80,9 @@ def test_pipeline_keeps_the_quantisation_tables_of_the_source(tmp_path):
     report = Pipeline(opts, CpuEngine(opts.filter_name), "cpu", False).run()
     assert report["processed"] == 1 and report["failed"] == 0
     source_tables = source_quantisation_tables((src / "a.jpg").read_bytes())
-    output_tables = source_quantisation_tables((out / "a.jpg").read_bytes())
+    output_tables = source_quantisation_tables((out / src.name / "a.jpg").read_bytes())
     assert output_tables == source_tables
-    assert read_subsampling((out / "a.jpg").read_bytes()) == 0
+    assert read_subsampling((out / src.name / "a.jpg").read_bytes()) == 0
 
 
 def test_source_mode_keeps_the_chroma_layout_of_the_source(tmp_path):
@@ -94,7 +94,7 @@ def test_source_mode_keeps_the_chroma_layout_of_the_source(tmp_path):
                       subsampling=SUBSAMPLING_SOURCE)
     report = Pipeline(opts, CpuEngine(opts.filter_name), "cpu", False).run()
     assert report["processed"] == 1
-    assert read_subsampling((out / "a.jpg").read_bytes()) == 2
+    assert read_subsampling((out / src.name / "a.jpg").read_bytes()) == 2
 
 
 def test_source_mode_falls_back_for_sources_without_tables(tmp_path):
@@ -109,7 +109,7 @@ def test_source_mode_falls_back_for_sources_without_tables(tmp_path):
                       source_fallback_quality=55)
     report = Pipeline(opts, CpuEngine(opts.filter_name), "cpu", False).run()
     assert report["processed"] == 1 and report["failed"] == 0
-    assert (out / "a.jpg").exists()
+    assert (out / src.name / "a.jpg").exists()
 
 
 def test_cli_accepts_the_source_preset(tmp_path):
