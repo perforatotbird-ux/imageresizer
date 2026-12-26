@@ -338,3 +338,35 @@ def scale_plan_for_reduced_decode(plan: Plan, reduce_scale: int) -> Plan:
         pad_left=plan.pad_left,
         pad_top=plan.pad_top,
     )
+
+
+def unorient_plan(plan: Plan, orientation: int) -> Plan:
+    """Map a display-coordinate Plan back to raw (pre-EXIF-orientation) coordinates.
+
+    Resizing in raw coordinates and applying EXIF orientation afterwards avoids
+    copying/transposing the full-resolution source frame.
+    """
+    if orientation <= 1 or orientation > 8:
+        return plan
+    dw, dh = plan.src_w, plan.src_h
+    if orientation == 2:
+        return Plan(dw, dh, plan.out_w, plan.out_h,
+                    dw - (plan.x0 + plan.cw), plan.y0, plan.cw, plan.ch)
+    if orientation == 3:
+        return Plan(dw, dh, plan.out_w, plan.out_h,
+                    dw - (plan.x0 + plan.cw), dh - (plan.y0 + plan.ch), plan.cw, plan.ch)
+    if orientation == 4:
+        return Plan(dw, dh, plan.out_w, plan.out_h,
+                    plan.x0, dh - (plan.y0 + plan.ch), plan.cw, plan.ch)
+    if orientation == 5:
+        return Plan(dh, dw, plan.out_h, plan.out_w,
+                    plan.y0, plan.x0, plan.ch, plan.cw)
+    if orientation == 6:
+        return Plan(dh, dw, plan.out_h, plan.out_w,
+                    plan.y0, dw - (plan.x0 + plan.cw), plan.ch, plan.cw)
+    if orientation == 7:
+        return Plan(dh, dw, plan.out_h, plan.out_w,
+                    dh - (plan.y0 + plan.ch), dw - (plan.x0 + plan.cw), plan.ch, plan.cw)
+    # orientation == 8
+    return Plan(dh, dw, plan.out_h, plan.out_w,
+                dh - (plan.y0 + plan.ch), plan.x0, plan.ch, plan.cw)

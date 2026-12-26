@@ -258,45 +258,29 @@ def apply_chroma_denoise(img, radius: float = 1.8, is_bgr: bool = True):
     import math
 
     channels = img.shape[2]
+    color = img[:, :, :3]
     if is_bgr:
-        b = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        r = img[:, :, 2].astype(np.float32)
+        ycrcb = cv2.cvtColor(color, cv2.COLOR_BGR2YCrCb)
     else:
-        r = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        b = img[:, :, 2].astype(np.float32)
-
-    y_val = 0.299 * r + 0.587 * g + 0.114 * b
-    cb = -0.168736 * r - 0.331264 * g + 0.5 * b
-    cr =  0.5 * r - 0.418688 * g - 0.081312 * b
+        ycrcb = cv2.cvtColor(color, cv2.COLOR_RGB2YCrCb)
 
     ksize = int(math.ceil(radius * 3.0)) * 2 + 1
-    cb_blur = cv2.GaussianBlur(cb, (ksize, ksize), radius, radius, borderType=cv2.BORDER_REFLECT_101)
-    cr_blur = cv2.GaussianBlur(cr, (ksize, ksize), radius, radius, borderType=cv2.BORDER_REFLECT_101)
-
-    r_new = y_val + 1.402 * cr_blur
-    g_new = y_val - 0.344136 * cb_blur - 0.714136 * cr_blur
-    b_new = y_val + 1.772 * cb_blur
-
-    y_rec = 0.299 * r_new + 0.587 * g_new + 0.114 * b_new
-    dy = y_val - y_rec
-    r_new += dy
-    g_new += dy
-    b_new += dy
-
-    r_out = np.clip(np.round(r_new), 0, 255).astype(np.uint8)
-    g_out = np.clip(np.round(g_new), 0, 255).astype(np.uint8)
-    b_out = np.clip(np.round(b_new), 0, 255).astype(np.uint8)
+    ycrcb[:, :, 1:] = cv2.GaussianBlur(
+        ycrcb[:, :, 1:], (ksize, ksize), radius, radius,
+        borderType=cv2.BORDER_REFLECT_101,
+    )
 
     if is_bgr:
-        out = np.dstack([b_out, g_out, r_out])
+        rgb_out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
     else:
-        out = np.dstack([r_out, g_out, b_out])
+        rgb_out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
 
     if channels == 4:
-        out = np.dstack([out, img[:, :, 3]])
-    return out
+        out = np.empty_like(img)
+        out[:, :, :3] = rgb_out
+        out[:, :, 3] = img[:, :, 3]
+        return out
+    return rgb_out
 
 
 def apply_vibrance(img, amount: float = 0.20, is_bgr: bool = True):
@@ -330,26 +314,30 @@ def apply_vibrance(img, amount: float = 0.20, is_bgr: bool = True):
 
     y = 0.299 * r + 0.587 * g + 0.114 * b
     cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
-    cr =  0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
+    cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
 
     d_cb = (cb - 108.0) * (1.0 / 18.0)
     d_cr = (cr - 152.0) * (1.0 / 16.0)
     d_sq = d_cb * d_cb + d_cr * d_cr
-    skin_weight = np.where(d_sq < 4.0, np.exp(-d_sq), 0.0)
+    skin_weight = np.zeros_like(d_sq)
+    skin_mask = d_sq < 4.0
+    if np.any(skin_mask):
+        skin_weight[skin_mask] = np.exp(-d_sq[skin_mask])
 
-    boost = amount * (1.0 - sat) * (1.0 - 0.85 * skin_weight)
+    factor = 1.0 + amount * (1.0 - sat) * (1.0 - 0.85 * skin_weight)
 
-    r_out = np.clip(np.round(y + (r - y) * (1.0 + boost)), 0, 255).astype(np.uint8)
-    g_out = np.clip(np.round(y + (g - y) * (1.0 + boost)), 0, 255).astype(np.uint8)
-    b_out = np.clip(np.round(y + (b - y) * (1.0 + boost)), 0, 255).astype(np.uint8)
-
+    out = np.empty_like(img)
     if is_bgr:
-        out = np.dstack([b_out, g_out, r_out])
+        out[:, :, 0] = np.clip(np.rint(y + (b - y) * factor), 0, 255).astype(np.uint8)
+        out[:, :, 1] = np.clip(np.rint(y + (g - y) * factor), 0, 255).astype(np.uint8)
+        out[:, :, 2] = np.clip(np.rint(y + (r - y) * factor), 0, 255).astype(np.uint8)
     else:
-        out = np.dstack([r_out, g_out, b_out])
+        out[:, :, 0] = np.clip(np.rint(y + (r - y) * factor), 0, 255).astype(np.uint8)
+        out[:, :, 1] = np.clip(np.rint(y + (g - y) * factor), 0, 255).astype(np.uint8)
+        out[:, :, 2] = np.clip(np.rint(y + (b - y) * factor), 0, 255).astype(np.uint8)
 
     if channels == 4:
-        out = np.dstack([out, img[:, :, 3]])
+        out[:, :, 3] = img[:, :, 3]
     return out
 
 
@@ -372,16 +360,9 @@ def apply_clarity(img, amount: float = 0.28, radius: float = 4.0, is_bgr: bool =
 
     channels = img.shape[2]
     h, w = img.shape[:2]
-    if is_bgr:
-        b = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        r = img[:, :, 2].astype(np.float32)
-    else:
-        r = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        b = img[:, :, 2].astype(np.float32)
-
-    y = 0.299 * r + 0.587 * g + 0.114 * b
+    color = img[:, :, :3]
+    y_u8 = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY if is_bgr else cv2.COLOR_RGB2GRAY)
+    y = y_u8.astype(np.float32)
 
     lw, lh = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
     y_low = cv2.resize(y, (lw, lh), interpolation=cv2.INTER_AREA)
@@ -392,23 +373,16 @@ def apply_clarity(img, amount: float = 0.28, radius: float = 4.0, is_bgr: bool =
     y_low_full = cv2.resize(y_blur, (w, h), interpolation=cv2.INTER_LINEAR)
 
     diff = y - y_low_full
-    diff_boost = (diff / (1.0 + np.abs(diff) / 64.0)) * amount
+    diff_boost = (diff / (1.0 + np.abs(diff) * (1.0 / 64.0))) * amount
 
-    shadow_weight = np.clip(y / 20.0, 0.0, 1.0)
-    highlight_weight = np.clip((255.0 - y) / 20.0, 0.0, 1.0)
-    delta = diff_boost * (shadow_weight * highlight_weight)
+    shadow_weight = np.clip(y * (1.0 / 20.0), 0.0, 1.0)
+    highlight_weight = np.clip((255.0 - y) * (1.0 / 20.0), 0.0, 1.0)
+    delta = (diff_boost * (shadow_weight * highlight_weight))[:, :, None]
 
-    r_out = np.clip(np.round(r + delta), 0, 255).astype(np.uint8)
-    g_out = np.clip(np.round(g + delta), 0, 255).astype(np.uint8)
-    b_out = np.clip(np.round(b + delta), 0, 255).astype(np.uint8)
-
-    if is_bgr:
-        out = np.dstack([b_out, g_out, r_out])
-    else:
-        out = np.dstack([r_out, g_out, b_out])
-
+    out = np.empty_like(img)
+    out[:, :, :3] = np.clip(np.rint(color.astype(np.float32) + delta), 0, 255).astype(np.uint8)
     if channels == 4:
-        out = np.dstack([out, img[:, :, 3]])
+        out[:, :, 3] = img[:, :, 3]
     return out
 
 
@@ -427,19 +401,11 @@ def apply_auto_levels(img, clip_percent: float = 0.001, is_bgr: bool = True):
     import cv2
 
     channels = img.shape[2]
-    if is_bgr:
-        b = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        r = img[:, :, 2].astype(np.float32)
-    else:
-        r = img[:, :, 0].astype(np.float32)
-        g = img[:, :, 1].astype(np.float32)
-        b = img[:, :, 2].astype(np.float32)
-
-    y = (0.299 * r + 0.587 * g + 0.114 * b).astype(np.uint8)
+    color = img[:, :, :3]
+    y = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY if is_bgr else cv2.COLOR_RGB2GRAY)
 
     # 64-bin histogram to mirror GPU kernel
-    hist, _ = np.histogram(y, bins=64, range=(0, 256))
+    hist = cv2.calcHist([y], [0], None, [64], [0, 256]).ravel()
     cdf = np.cumsum(hist)
     npix = y.size
     t_low = int(npix * clip_percent)
@@ -453,9 +419,11 @@ def apply_auto_levels(img, clip_percent: float = 0.001, is_bgr: bool = True):
         scale = 255.0 / (p_high - p_low)
         lut = np.clip(np.round((np.arange(256, dtype=np.float32) - p_low) * scale), 0, 255).astype(np.uint8)
         if channels == 4:
-            rgb = cv2.LUT(img[:, :, :3], lut)
-            return np.dstack([rgb, img[:, :, 3]])
-        else:
-            return cv2.LUT(img, lut)
+            rgb = cv2.LUT(color, lut)
+            out = np.empty_like(img)
+            out[:, :, :3] = rgb
+            out[:, :, 3] = img[:, :, 3]
+            return out
+        return cv2.LUT(img, lut)
     return img
 

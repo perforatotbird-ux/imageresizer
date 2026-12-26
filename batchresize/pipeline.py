@@ -22,9 +22,10 @@ from .cpu_backend import CpuEngine, decode_to_rgb
 from .validation import dimensions, positive
 from .safety import (atomic_write, check_roots, path_key, protect_target,
                      reject_links, source_identities, ResumeState)
-from .geometry import Plan, compute_box, make_plan
-from .imageio_meta import (SourceMeta, has_alpha_hint, is_truncated_jpeg,
-                           read_source_meta, splice_metadata)
+from .geometry import Plan, compute_box, make_plan, unorient_plan
+from .imageio_meta import (SourceMeta, build_metadata_segments, has_alpha_hint,
+                           is_truncated_jpeg, read_source_meta,
+                           splice_metadata, splice_precomputed_metadata)
 from .presets import SUBSAMPLING_NAMES, auto_subsampling
 from .source_quality import (FALLBACK_QUALITY, FALLBACK_SUBSAMPLING,
                               QUALITY_SOURCE, SUBSAMPLING_SOURCE,
@@ -793,7 +794,9 @@ class Pipeline:
                         if is_truncated_jpeg(data):
                             raise ValueError("truncated JPEG (missing EOI marker)")
                     meta = read_source_meta(data)
-                    digest = hashlib.sha256(data).hexdigest()
+                    digest = hashlib.sha256(data).hexdigest() if (
+                        not self.opts.overwrite and self.opts.skip_existing
+                    ) else ""
                     targets = self._targets_by_source[src]
                     tasks: list[OutputTask] = []
                     if self.opts.variants:
@@ -913,8 +916,7 @@ class Pipeline:
                 for job in batch:
                     self._process_hybrid_one(job)
             else:
-                with self._gpu_lock:
-                    self._process_gpu_batch(batch)
+                self._process_gpu_batch(batch)
 
     @staticmethod
     def _gpu_estimate(job):
@@ -950,6 +952,8 @@ class Pipeline:
                                self._sources, self._identities)
                 atomic_write(res.out, res.jpeg, self.opts.fsync,
                              overwrite=self.opts.overwrite)
+                if not res.job.digest:
+                    res.job.digest = hashlib.sha256(res.job.data).hexdigest()
                 with self._state_lock:
                     self._resume.record(
                         res.job, res.jpeg, self.opts.input_dir,
@@ -1027,28 +1031,40 @@ class Pipeline:
         target_size_achieved = None
         if self.opts.max_file_size:
             from .size_limit import optimize_jpeg_quality, parse_size_bytes
+            from .color_management import SRGB_ICC_BYTES, COLOR_POLICY_SRGB
             max_bytes = parse_size_bytes(self.opts.max_file_size)
 
+            output_icc = None
+            if self.opts.keep_icc:
+                if self.opts.color_policy == COLOR_POLICY_SRGB:
+                    output_icc = SRGB_ICC_BYTES
+                elif job.meta.icc and job.meta.mode not in ("RGB", "RGBA", "P"):
+                    output_icc = SRGB_ICC_BYTES
+                elif job.meta.icc:
+                    output_icc = job.meta.icc
+            needs_splice = bool(
+                (self.opts.keep_exif and job.meta.exif)
+                or output_icc
+                or self.opts.strip_personal_data
+            )
+            pre_segments = (
+                build_metadata_segments(
+                    job.meta.exif if self.opts.keep_exif else None,
+                    output_icc,
+                    dimensions=(task.plan.target_w, task.plan.target_h),
+                    strip_personal=self.opts.strip_personal_data,
+                    keep_datetime=self.opts.keep_datetime,
+                )
+                if needs_splice
+                else b""
+            )
+
             def splice_check(j: bytes) -> bytes:
-                output_icc = None
-                if self.opts.keep_icc:
-                    from .color_management import SRGB_ICC_BYTES, COLOR_POLICY_SRGB
-                    if self.opts.color_policy == COLOR_POLICY_SRGB:
-                        output_icc = SRGB_ICC_BYTES
-                    elif job.meta.icc and job.meta.mode not in ("RGB", "RGBA", "P"):
-                        output_icc = SRGB_ICC_BYTES
-                    elif job.meta.icc:
-                        output_icc = job.meta.icc
-                if self.opts.keep_exif or self.opts.keep_icc or self.opts.strip_personal_data:
-                    return splice_metadata(
-                        j,
-                        job.meta.exif if self.opts.keep_exif else None,
-                        output_icc,
-                        dimensions=(task.plan.target_w, task.plan.target_h),
-                        strip_personal=self.opts.strip_personal_data,
-                        keep_datetime=self.opts.keep_datetime,
-                    )
-                return j
+                if not needs_splice:
+                    return j
+                return splice_precomputed_metadata(
+                    j, pre_segments, strip_personal=self.opts.strip_personal_data
+                )
 
             def encode_fn(im, q):
                 return engine.encode(im, q, task.subsampling, task.qtables)
@@ -1250,8 +1266,9 @@ class Pipeline:
             if not self.opts.linear_light:
                 if img.shape[2] == 4 or job.has_alpha or has_alpha:
                     img = engine.composite_bg(img, self.opts.bg_color)
-                img = engine.apply_orientation(img, job.meta.orientation)
-            else:
+                if needs_cms:
+                    img = engine.apply_orientation(img, job.meta.orientation)
+            elif needs_cms:
                 img = engine.apply_orientation(img, job.meta.orientation)
 
             if self.opts.enhancements.chroma_denoise.enabled:
@@ -1260,13 +1277,14 @@ class Pipeline:
 
             t2 = time.perf_counter()
             count = max(1, len(tasks))
+            defer_orient = (not needs_cms) and (job.meta.orientation != 1)
             for task in tasks:
                 try:
                     t3 = time.perf_counter()
-                    exec_plan = task.plan
+                    exec_plan = unorient_plan(task.plan, job.meta.orientation) if defer_orient else task.plan
                     if reduce_scale > 1:
                         from .geometry import scale_plan_for_reduced_decode
-                        exec_plan = scale_plan_for_reduced_decode(task.plan, reduce_scale)
+                        exec_plan = scale_plan_for_reduced_decode(exec_plan, reduce_scale)
 
                     if self.opts.linear_light:
                         if img.shape[2] == 4 or job.has_alpha or has_alpha:
@@ -1293,6 +1311,9 @@ class Pipeline:
                             small = linear_to_srgb(res_lin, dither=self.opts.enhancements.dither)
                     else:
                         small = engine.resize(img, exec_plan)
+
+                    if defer_orient:
+                        small = engine.apply_orientation(small, job.meta.orientation)
 
                     if self.opts.enhancements.auto_levels.enabled:
                         from .enhancements import apply_auto_levels
@@ -1368,75 +1389,83 @@ class Pipeline:
         batch = [j for j in batch if j not in managed]
         if not batch:
             return
-        t0 = time.perf_counter()
-        arrs = self.engine.decode_batch([j.data for j in batch], [j.has_alpha for j in batch])
-        self._sync_profile()
-        if len(arrs) != len(batch):
-            raise RuntimeError("decoder returned wrong batch length")
-        decode_time = (time.perf_counter() - t0) / len(batch)
-        for job, arr in zip(batch, arrs):
-            if arr is None:
-                self._gpu_fallback(job, RuntimeError("GPU decode rejected file"))
-                continue
-            try:
-                t1 = time.perf_counter()
-                if self.opts.color_policy == COLOR_POLICY_SRGB and job.meta.icc:
-                    kind = get_icc_profile_kind(job.meta.icc)
-                    if kind == "display_p3" and hasattr(self.engine, "convert_display_p3_to_srgb"):
-                        arr = self.engine.convert_display_p3_to_srgb(arr)
-                if int(arr.shape[2]) == 4:
-                    if self.opts.linear_light:
-                        try:
-                            arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color, linear_light=True)
-                        except TypeError:
-                            arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
-                    else:
-                        arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
-                elif job.has_alpha:
-                    raise ValueError("decoder dropped source alpha")
-                if self.opts.enhancements.chroma_denoise.enabled:
-                    arr = self.engine.apply_chroma_denoise(arr, self.opts.enhancements.chroma_denoise.radius)
-                self._sync_profile()
-                t2 = time.perf_counter()
-                tasks = self._job_tasks(job)
-                count = max(1, len(tasks))
-                for task in tasks:
-                    try:
+        finished_items = []
+        fallback_items = []
+        with self._gpu_lock:
+            t0 = time.perf_counter()
+            arrs = self.engine.decode_batch([j.data for j in batch], [j.has_alpha for j in batch])
+            self._sync_profile()
+            if len(arrs) != len(batch):
+                raise RuntimeError("decoder returned wrong batch length")
+            decode_time = (time.perf_counter() - t0) / len(batch)
+            for job, arr in zip(batch, arrs):
+                if arr is None:
+                    fallback_items.append((job, RuntimeError("GPU decode rejected file")))
+                    continue
+                try:
+                    t1 = time.perf_counter()
+                    if self.opts.color_policy == COLOR_POLICY_SRGB and job.meta.icc:
+                        kind = get_icc_profile_kind(job.meta.icc)
+                        if kind == "display_p3" and hasattr(self.engine, "convert_display_p3_to_srgb"):
+                            arr = self.engine.convert_display_p3_to_srgb(arr)
+                    if int(arr.shape[2]) == 4:
                         if self.opts.linear_light:
                             try:
-                                small = self.engine.resize(arr, task.plan, linear_light=True, dither=self.opts.enhancements.dither)
+                                arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color, linear_light=True)
                             except TypeError:
-                                small = self.engine.resize(arr, task.plan)
+                                arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
                         else:
-                            small = self.engine.resize(arr, task.plan)
-                        if self.opts.enhancements.auto_levels.enabled:
-                            small = self.engine.apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent)
-                        if self.opts.enhancements.clarity.enabled:
-                            small = self.engine.apply_clarity(small, self.opts.enhancements.clarity.amount)
-                        if self.opts.sharpen.enabled:
-                            from .sharpen import apply_sharpen
-                            small = apply_sharpen(small, self.opts.sharpen)
-                        if self.opts.enhancements.vibrance.enabled:
-                            small = self.engine.apply_vibrance(small, self.opts.enhancements.vibrance.amount)
-                        if task.plan.is_pad:
-                            from .geometry import apply_pad
-                            small = apply_pad(small, task.plan, self.opts.bg_color)
-                        self._sync_profile()
-                        t3 = time.perf_counter()
-                        task, jpeg, actual_quality, target_size_achieved = self._encode_with_size_limit(
-                            job, task, small, self.engine)
-                        self._sync_profile()
-                        self._finish(job, task, jpeg, {
-                            "decode": decode_time / count,
-                            "normalize": (t2 - t1) / count,
-                            "resize": t3 - t2,
-                            "encode": time.perf_counter() - t3,
-                        }, "nvimgcodec-auto", actual_quality=actual_quality, target_size_achieved=target_size_achieved)
-                    except Exception as exc:
-                        self._gpu_fallback(job, exc)
-                        break
-            except Exception as exc:
-                self._gpu_fallback(job, exc)
+                            arr = self.engine.alpha_to_rgb(arr, self.opts.bg_color)
+                    elif job.has_alpha:
+                        raise ValueError("decoder dropped source alpha")
+                    if self.opts.enhancements.chroma_denoise.enabled:
+                        arr = self.engine.apply_chroma_denoise(arr, self.opts.enhancements.chroma_denoise.radius)
+                    self._sync_profile()
+                    t2 = time.perf_counter()
+                    tasks = self._job_tasks(job)
+                    count = max(1, len(tasks))
+                    for task in tasks:
+                        try:
+                            if self.opts.linear_light:
+                                try:
+                                    small = self.engine.resize(arr, task.plan, linear_light=True, dither=self.opts.enhancements.dither)
+                                except TypeError:
+                                    small = self.engine.resize(arr, task.plan)
+                            else:
+                                small = self.engine.resize(arr, task.plan)
+                            if self.opts.enhancements.auto_levels.enabled:
+                                small = self.engine.apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent)
+                            if self.opts.enhancements.clarity.enabled:
+                                small = self.engine.apply_clarity(small, self.opts.enhancements.clarity.amount)
+                            if self.opts.sharpen.enabled:
+                                from .sharpen import apply_sharpen
+                                small = apply_sharpen(small, self.opts.sharpen)
+                            if self.opts.enhancements.vibrance.enabled:
+                                small = self.engine.apply_vibrance(small, self.opts.enhancements.vibrance.amount)
+                            if task.plan.is_pad:
+                                from .geometry import apply_pad
+                                small = apply_pad(small, task.plan, self.opts.bg_color)
+                            self._sync_profile()
+                            t3 = time.perf_counter()
+                            task, jpeg, actual_quality, target_size_achieved = self._encode_with_size_limit(
+                                job, task, small, self.engine)
+                            self._sync_profile()
+                            finished_items.append((job, task, jpeg, {
+                                "decode": decode_time / count,
+                                "normalize": (t2 - t1) / count,
+                                "resize": t3 - t2,
+                                "encode": time.perf_counter() - t3,
+                            }, "nvimgcodec-auto", actual_quality, target_size_achieved))
+                        except Exception as exc:
+                            fallback_items.append((job, exc))
+                            break
+                except Exception as exc:
+                    fallback_items.append((job, exc))
+        for job, task, jpeg, timings, backend_lbl, actual_quality, target_size_achieved in finished_items:
+            self._finish(job, task, jpeg, timings, backend_lbl,
+                         actual_quality=actual_quality, target_size_achieved=target_size_achieved)
+        for job, exc in fallback_items:
+            self._gpu_fallback(job, exc)
 
     def _sync_profile(self):
         if self.opts.profile_cuda and hasattr(self.engine, "synchronize"):
@@ -1459,9 +1488,9 @@ class Pipeline:
             t0 = time.perf_counter()
             rgb, has_alpha = decode_to_rgb(job.data, self.opts.bg_color)
             t1 = time.perf_counter()
+            finished_items = []
             with self._gpu_lock:
                 arr = engine.to_device(rgb)
-                arr = engine.apply_orientation(arr, job.meta.orientation)
                 self._sync_profile()
                 t2 = time.perf_counter()
                 if int(arr.shape[2]) == 4:
@@ -1477,14 +1506,18 @@ class Pipeline:
                 self._sync_profile()
                 tasks = self._job_tasks(job)
                 count = max(1, len(tasks))
+                defer_orient = job.meta.orientation != 1
                 for task in tasks:
+                    exec_plan = unorient_plan(task.plan, job.meta.orientation) if defer_orient else task.plan
                     if self.opts.linear_light:
                         try:
-                            small = engine.resize(arr, task.plan, linear_light=True, dither=self.opts.enhancements.dither)
+                            small = engine.resize(arr, exec_plan, linear_light=True, dither=self.opts.enhancements.dither)
                         except TypeError:
-                            small = engine.resize(arr, task.plan)
+                            small = engine.resize(arr, exec_plan)
                     else:
-                        small = engine.resize(arr, task.plan)
+                        small = engine.resize(arr, exec_plan)
+                    if defer_orient:
+                        small = engine.apply_orientation(small, job.meta.orientation)
                     if self.opts.enhancements.auto_levels.enabled:
                         small = engine.apply_auto_levels(small, self.opts.enhancements.auto_levels.clip_percent)
                     if self.opts.enhancements.clarity.enabled:
@@ -1507,8 +1540,10 @@ class Pipeline:
                                "normalize": (t2 - t1) / count,
                                "resize": t3 - t2, "encode": t4 - t3}
                     self._sync_profile()
-                    self._finish(job, task, jpeg, timings, "hybrid",
-                                 actual_quality=actual_quality, target_size_achieved=target_size_achieved)
+                    finished_items.append((task, jpeg, timings, actual_quality, target_size_achieved))
+            for task, jpeg, timings, actual_quality, target_size_achieved in finished_items:
+                self._finish(job, task, jpeg, timings, "hybrid",
+                             actual_quality=actual_quality, target_size_achieved=target_size_achieved)
         except Exception:
             raise
 

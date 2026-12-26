@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import struct
 from dataclasses import dataclass
 from typing import Optional
@@ -58,6 +59,9 @@ def read_source_meta(data: bytes) -> SourceMeta:
         return SourceMeta(int(w), int(h), orientation, exif, icc, im.mode, alpha)
 
 
+_JPEG_MARKER_RE = re.compile(rb"\xff(?!\x00)")
+
+
 def is_truncated_jpeg(data: bytes) -> bool:
     """Marker-structure check only, NOT proof of entropy/pixel integrity.
 
@@ -72,16 +76,17 @@ def is_truncated_jpeg(data: bytes) -> bool:
         if data[i] != 255:
             if not scan:
                 return True
-            # Entropy-coded data: jump to the next marker byte in C instead of
-            # walking megabytes of scan data one Python byte at a time.
-            i = data.find(b"\xff", i + 1)
-            if i < 0:
+            # Entropy-coded data: jump directly to the next non-stuffed 0xFF
+            # marker candidate in C instead of iterating over every 0xFF 0x00.
+            m = _JPEG_MARKER_RE.search(data, i + 1)
+            if m is None:
                 return True
+            i = m.start()
             continue
         i += 1
-        while i < len(data) and data[i] == 255:
+        while i < n and data[i] == 255:
             i += 1
-        if i >= len(data):
+        if i >= n:
             return True
         marker = data[i]; i += 1
         if marker == 0 and scan or 0xD0 <= marker <= 0xD7:
@@ -90,10 +95,10 @@ def is_truncated_jpeg(data: bytes) -> bool:
             return not scan
         if marker in (0xD8, 0x01):
             continue
-        if i + 2 > len(data):
+        if i + 2 > n:
             return True
         seg_len = int.from_bytes(data[i:i+2], "big")
-        if seg_len < 2 or i + seg_len > len(data):
+        if seg_len < 2 or i + seg_len > n:
             return True
         scan = scan or marker == 0xDA
         i += seg_len
@@ -305,6 +310,43 @@ def _strip_app12(jpeg: bytes) -> bytes:
     return _strip_app_segments(jpeg, strip_personal=False)
 
 
+def build_metadata_segments(
+    exif: Optional[bytes],
+    icc: Optional[bytes],
+    dimensions=None,
+    strip_personal: bool = False,
+    keep_datetime: bool = False,
+) -> bytes:
+    """Serialize cleaned EXIF and ICC APP1/APP2 segments once for reuse."""
+    segments = b""
+    if exif:
+        cleaned_exif = clean_exif(
+            exif,
+            dimensions=dimensions,
+            strip_personal=strip_personal,
+            keep_datetime=keep_datetime,
+        )
+        segments += _app_segment(0xE1, b"Exif\x00\x00" + cleaned_exif)
+    if icc:
+        for chunk in _icc_chunks(icc):
+            segments += _app_segment(0xE2, chunk)
+    return segments
+
+
+def splice_precomputed_metadata(
+    jpeg: bytes,
+    segments: bytes,
+    strip_personal: bool = False,
+) -> bytes:
+    """Insert prebuilt EXIF/ICC segments into an encoded JPEG right after SOI."""
+    if not segments and not strip_personal:
+        return jpeg
+    if not jpeg.startswith(b"\xFF\xD8"):
+        raise ValueError("not a JPEG stream")
+    cleaned = _strip_app_segments(jpeg, strip_personal=strip_personal)
+    return cleaned[:2] + segments + cleaned[2:]
+
+
 def splice_metadata(jpeg: bytes, exif: Optional[bytes],
                     icc: Optional[bytes], dimensions=None,
                     strip_personal: bool = False,
@@ -320,23 +362,11 @@ def splice_metadata(jpeg: bytes, exif: Optional[bytes],
     if not jpeg.startswith(b"\xFF\xD8"):
         raise ValueError("not a JPEG stream")
 
-    cleaned = _strip_app_segments(jpeg, strip_personal=strip_personal)
-
-    segments = b""
-    if exif:
-        cleaned_exif = clean_exif(
-            exif,
-            dimensions=dimensions,
-            strip_personal=strip_personal,
-            keep_datetime=keep_datetime,
-        )
-        payload = b"Exif\x00\x00" + cleaned_exif
-        segments += _app_segment(0xE1, payload)
-    if icc:
-        for chunk in _icc_chunks(icc):
-            segments += _app_segment(0xE2, chunk)
-
-    return cleaned[:2] + segments + cleaned[2:]
+    segments = build_metadata_segments(
+        exif, icc, dimensions=dimensions,
+        strip_personal=strip_personal, keep_datetime=keep_datetime,
+    )
+    return splice_precomputed_metadata(jpeg, segments, strip_personal=strip_personal)
 
 
 def verify_metadata_sanitized(jpeg: bytes, keep_datetime: bool = False) -> None:

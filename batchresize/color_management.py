@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from typing import Optional, Tuple
 import numpy as np
 from PIL import Image, ImageCms
@@ -25,6 +26,27 @@ SUPPORTED_COLOR_POLICIES = {
 _srgb_profile_obj = ImageCms.createProfile("sRGB")
 SRGB_ICC_BYTES: bytes = ImageCms.ImageCmsProfile(_srgb_profile_obj).tobytes()
 
+# Precalculated LUT for linear float32 [0.0..1.0] -> sRGB [0..255]
+_lin_grid = np.linspace(0.0, 1.0, 65536, dtype=np.float32)
+_LINEAR_TO_SRGB_255_LUT: np.ndarray = np.where(
+    _lin_grid <= 0.0031308,
+    _lin_grid * 12.92,
+    1.055 * np.power(np.maximum(_lin_grid, 0.0031308), 1.0 / 2.4) - 0.055,
+).astype(np.float32) * 255.0
+_LINEAR_TO_SRGB_U8_LUT: np.ndarray = np.clip(
+    np.round(_LINEAR_TO_SRGB_255_LUT), 0.0, 255.0
+).astype(np.uint8)
+
+_CMS_TRANSFORM_CACHE: dict[tuple[bytes, str], object] = {}
+_CMS_CACHE_LOCK = threading.Lock()
+_DISPLAY_P3_TO_SRGB_M = np.array(
+    [
+        [1.2249, -0.2249, 0.0],
+        [-0.0420, 1.0420, 0.0],
+        [-0.0197, -0.0786, 1.0983],
+    ],
+    dtype=np.float32,
+)
 # Precalculated LUT for sRGB uint8 [0..255] -> linear float32 [0.0..1.0]
 _c = np.arange(256, dtype=np.float32) / 255.0
 SRGB_TO_LINEAR_LUT: np.ndarray = np.where(
@@ -116,19 +138,15 @@ def srgb_to_linear(arr: np.ndarray) -> np.ndarray:
 
 def linear_to_srgb(arr: np.ndarray, dither: bool = False) -> np.ndarray:
     """Convert linear float32 [0.0..1.0] to sRGB uint8 [0..255] with optional TPDF dither."""
-    clipped = np.clip(arr, 0.0, 1.0).astype(np.float32)
-    low = clipped <= 0.0031308
-    out = np.empty_like(clipped, dtype=np.float32)
-    out[low] = clipped[low] * 12.92
-    out[~low] = 1.055 * np.power(clipped[~low], 1.0 / 2.4) - 0.055
-    val = out * 255.0
-    if dither:
-        # Triangular PDF (TPDF) dither: (u1 + u2 - 1.0) with zero mean E[d] = 0.0
-        # Prevents quantization banding when converting high bit depth/linear to 8-bit sRGB.
-        rng = np.random.default_rng()
-        noise = rng.random(val.shape, dtype=np.float32) + rng.random(val.shape, dtype=np.float32) - 1.0
-        val = val + noise
-    return np.clip(np.round(val), 0.0, 255.0).astype(np.uint8)
+    idx = np.clip(np.rint(np.clip(arr, 0.0, 1.0) * 65535.0), 0, 65535).astype(np.int32)
+    if not dither:
+        return _LINEAR_TO_SRGB_U8_LUT[idx]
+    val = _LINEAR_TO_SRGB_255_LUT[idx]
+    # Triangular PDF (TPDF) dither: (u1 + u2 - 1.0) with zero mean E[d] = 0.0
+    # Prevents quantization banding when converting high bit depth/linear to 8-bit sRGB.
+    rng = np.random.Generator(np.random.SFC64())
+    noise = rng.random(val.shape, dtype=np.float32) + rng.random(val.shape, dtype=np.float32) - 1.0
+    return np.clip(np.rint(val + noise), 0.0, 255.0).astype(np.uint8)
 
 
 def premultiply_alpha(rgba_float: np.ndarray) -> np.ndarray:
@@ -171,6 +189,25 @@ def composite_linear_bg(
     return np.clip(out, 0.0, 1.0)
 
 
+def _apply_icc_to_srgb(im: Image.Image, icc_raw: bytes, src_profile) -> Image.Image:
+    """Convert image using a cached LittleCMS transform to sRGB."""
+    colour = im.convert("L") if im.mode == "LA" else (
+        im.convert("RGB") if im.mode in ("RGB", "RGBA") else im
+    )
+    key = (icc_raw, colour.mode)
+    with _CMS_CACHE_LOCK:
+        transform = _CMS_TRANSFORM_CACHE.get(key)
+    if transform is None:
+        transform = ImageCms.buildTransform(
+            src_profile, _srgb_profile_obj, colour.mode, "RGB"
+        )
+        with _CMS_CACHE_LOCK:
+            if len(_CMS_TRANSFORM_CACHE) >= 64:
+                _CMS_TRANSFORM_CACHE.clear()
+            _CMS_TRANSFORM_CACHE[key] = transform
+    return ImageCms.applyTransform(colour, transform)
+
+
 def decode_and_manage_color(
     data: bytes,
     policy: str = COLOR_POLICY_PRESERVE,
@@ -203,17 +240,23 @@ def decode_and_manage_color(
                     f"cannot parse source ICC profile safely: corrupt profile ({exc})"
                 ) from exc
 
-        srgb_profile = ImageCms.createProfile("sRGB")
-
         if canonical_policy == COLOR_POLICY_SRGB:
             if src_profile is not None:
-                # Convert from source ICC to sRGB
-                colour = im.convert("L") if im.mode == "LA" else (
-                    im.convert("RGB") if im.mode in ("RGB", "RGBA") else im
-                )
-                im = ImageCms.profileToProfile(
-                    colour, src_profile, srgb_profile, outputMode="RGB"
-                )
+                kind = get_icc_profile_kind(icc_raw)
+                if kind == "srgb" and im.mode in ("RGB", "RGBA"):
+                    im = im.convert("RGB")
+                elif kind == "display_p3" and im.mode in ("RGB", "RGBA"):
+                    rgb_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                    lin = srgb_to_linear(rgb_arr)
+                    srgb_arr = linear_to_srgb(lin @ _DISPLAY_P3_TO_SRGB_M.T, dither=False)
+                    if alpha is not None:
+                        rgba = np.empty((srgb_arr.shape[0], srgb_arr.shape[1], 4), dtype=np.uint8)
+                        rgba[:, :, :3] = srgb_arr
+                        rgba[:, :, 3] = np.asarray(alpha, dtype=np.uint8)
+                        return rgba, True, (SRGB_ICC_BYTES if keep_icc else None)
+                    return np.ascontiguousarray(srgb_arr), False, (SRGB_ICC_BYTES if keep_icc else None)
+                else:
+                    im = _apply_icc_to_srgb(im, icc_raw, src_profile)
             elif im.mode in ("CMYK", "YCbCr"):
                 im = im.convert("RGB")
             elif im.mode.startswith("I;16"):
@@ -238,10 +281,7 @@ def decode_and_manage_color(
                     output_icc = icc_raw if keep_icc else None
                 else:
                     # Non-RGB space with profile (e.g. CMYK): convert to sRGB
-                    colour = im.convert("L") if im.mode == "LA" else im
-                    im = ImageCms.profileToProfile(
-                        colour, src_profile, srgb_profile, outputMode="RGB"
-                    )
+                    im = _apply_icc_to_srgb(im, icc_raw, src_profile)
                     # When converted to another space, never keep the non-RGB ICC
                     output_icc = SRGB_ICC_BYTES if keep_icc else None
             elif im.mode in ("RGB", "RGBA", "P"):

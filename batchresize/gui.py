@@ -60,6 +60,12 @@ SUBSAMPLING_CHOICES = [
     ("420", "4:2:0 \xb7 \u043c\u0435\u043d\u044c\u0448\u0438\u0439 \u0444\u0430\u0439\u043b"),
 ]
 
+NOTIFY_SOUND_LABELS = {
+    "system": "\u0421\u0438\u0441\u0442\u0435\u043c\u043d\u044b\u0439 \u0441\u0438\u0433\u043d\u0430\u043b",
+    "chime": "\u041c\u0435\u043b\u043e\u0434\u0438\u044f",
+    "beep": "\u041a\u043e\u0440\u043e\u0442\u043a\u0438\u0439 \u043f\u0438\u0441\u043a",
+}
+
 PROGRESS_RE = re.compile(
     r"(\d+)/(\d+) (?:files|outputs) \| ([\d.]+) (?:file|output)/s \| ([\d.]+)s \| "
     r"threads: readers=(\d+) processors=(\d+) writers=(\d+)"
@@ -103,6 +109,17 @@ class BatchResizeUI(tk.Tk):
         self.worker = find_worker_python() or Path(sys.executable)
 
         self.input_var = tk.StringVar(value=str(DEFAULT_INPUT))
+        self.input_dirs: list[str] = [str(DEFAULT_INPUT)] if str(DEFAULT_INPUT).strip() else []
+        self._input_is_default = True
+        self._syncing_input_dirs = False
+        self.drop_hint_var = tk.StringVar(value="")
+        self._drop_tokens: list[object] = []
+        self._input_queue: list[str] = []
+        self._input_queue_total = 0
+        self._input_queue_done = 0
+        self._input_queue_errors = 0
+        self._base_run_args: list[str] = []
+        self._queue_start_time = 0.0
         self.output_var = tk.StringVar(value=str(DEFAULT_OUTPUT))
         self.recursive_note = tk.StringVar(value="")
 
@@ -213,6 +230,19 @@ class BatchResizeUI(tk.Tk):
         self.up_bench_var = tk.StringVar(value="Бенчмарк не запускался")
         self._last_bench: dict | None = None
 
+        from .ui_view import _load_ui_state
+        _ui_state = _load_ui_state()
+        self.NOTIFY_SOUND_LABELS = NOTIFY_SOUND_LABELS
+        self.notify_var = tk.BooleanVar(value=bool(_ui_state.get("notify", True)))
+        self.notify_sound_var = tk.BooleanVar(value=bool(_ui_state.get("notify_sound", True)))
+        self._notify_sound_key = str(_ui_state.get("notify_sound_name", "system"))
+        if self._notify_sound_key not in NOTIFY_SOUND_LABELS:
+            self._notify_sound_key = "system"
+        self.notify_sound_label_var = tk.StringVar(
+            value=NOTIFY_SOUND_LABELS[self._notify_sound_key])
+        self._toast = None
+        self._toast_after = None
+
         self._load_profile_store()
         self._build()
         self._upscale_refresh_models()
@@ -225,6 +255,9 @@ class BatchResizeUI(tk.Tk):
         self._install_ui_traces()
         self._install_preview_traces()
         self._install_profile_traces()
+        self.notify_var.trace_add("write", self._save_notify_prefs)
+        self.notify_sound_var.trace_add("write", self._save_notify_prefs)
+        self.notify_sound_label_var.trace_add("write", self._save_notify_prefs)
         for error in self._profile_errors:
             self._log_line(error)
         self._initializing = False
@@ -245,6 +278,210 @@ class BatchResizeUI(tk.Tk):
         path = filedialog.askdirectory(initialdir=initial)
         if path:
             var.set(path)
+
+    def _get_input_dirs(self) -> list[Path]:
+        seen: set[str] = set()
+        result: list[Path] = []
+        items = list(self.input_dirs)
+        if not items:
+            primary = self.input_var.get().strip()
+            if primary:
+                items = [primary]
+        for raw in items:
+            raw = raw.strip()
+            if not raw:
+                continue
+            key = os.path.normcase(os.path.normpath(raw))
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(Path(raw))
+        return result
+
+    def _sync_input_listbox(self) -> None:
+        lb = getattr(self, "input_dirs_listbox", None)
+        if lb is not None:
+            lb.delete(0, "end")
+            for path in self.input_dirs:
+                lb.insert("end", path)
+        if hasattr(self, "drop_hint_var"):
+            count = len(self.input_dirs)
+            self.drop_hint_var.set(
+                f"\u041f\u0430\u043f\u043e\u043a: {count}" if count else "\u041f\u0435\u0440\u0435\u0442\u0430\u0449\u0438\u0442\u0435 \u043f\u0430\u043f\u043a\u0438"
+            )
+
+    def _sync_input_state(self) -> None:
+        self._syncing_input_dirs = True
+        try:
+            self.input_var.set(self.input_dirs[0] if self.input_dirs else "")
+        finally:
+            self._syncing_input_dirs = False
+        self._sync_input_listbox()
+
+    def _register_drop_zone(self, drop_widget) -> None:
+        from .win_dnd import enable_drop_zone
+        token = enable_drop_zone(
+            drop_widget, lambda paths: self._events.put_nowait(("drop", paths))
+        )
+        if token is not None:
+            self._drop_tokens.append(token)
+
+    # -- notifications -------------------------------------------------------
+    def _save_notify_prefs(self, *_args) -> None:
+        from .ui_view import _save_ui_state
+        label = self.notify_sound_label_var.get()
+        key = next((k for k, v in NOTIFY_SOUND_LABELS.items() if v == label), None)
+        if key is None:
+            key = self._notify_sound_key
+        self._notify_sound_key = key
+        _save_ui_state(
+            notify=bool(self.notify_var.get()),
+            notify_sound=bool(self.notify_sound_var.get()),
+            notify_sound_name=key,
+        )
+
+    def _on_notify_sound_change(self, _event=None) -> None:
+        self._save_notify_prefs()
+
+    def _play_notify_sound(self) -> None:
+        if not self.notify_sound_var.get():
+            return
+        key = self._notify_sound_key
+
+        def worker() -> None:
+            try:
+                if sys.platform == "win32":
+                    import winsound
+                    if key == "beep":
+                        winsound.Beep(880, 180)
+                    elif key == "chime":
+                        for freq, dur in ((784, 140), (988, 140), (1175, 220)):
+                            winsound.Beep(freq, dur)
+                    else:
+                        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                else:
+                    self.after(0, self.bell)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_toast(self, title: str, message: str, ok: bool) -> None:
+        self._close_toast()
+        try:
+            palette = getattr(self.view, "palette", None) or {}
+            bg = palette.get("card_bg", "#FFFFFF")
+            ink = palette.get("ink", "#17243B")
+            muted = palette.get("muted", "#596981")
+            accent = palette.get("hint_ok" if ok else "hint_err", "#216040")
+            border = palette.get("border", "#DFE5EF")
+            toast = tk.Toplevel(self)
+            toast.overrideredirect(True)
+            try:
+                toast.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            frame = tk.Frame(toast, bg=bg, highlightbackground=border, highlightthickness=1)
+            frame.pack(fill="both", expand=True)
+            tk.Frame(frame, bg=accent, width=6).pack(side="left", fill="y")
+            body = tk.Frame(frame, bg=bg, padx=14, pady=10)
+            body.pack(side="left", fill="both", expand=True)
+            tk.Label(body, text=title, bg=bg, fg=ink, font=("Segoe UI", 10, "bold"),
+                     anchor="w").pack(anchor="w")
+            tk.Label(body, text=message, bg=bg, fg=muted, font=("Segoe UI", 9),
+                     anchor="w", justify="left", wraplength=320).pack(anchor="w", pady=(4, 0))
+            toast.update_idletasks()
+            w = max(340, toast.winfo_reqwidth())
+            h = max(74, toast.winfo_reqheight())
+            x = max(0, self.winfo_screenwidth() - w - 24)
+            y = max(0, self.winfo_screenheight() - h - 72)
+            toast.geometry(f"{w}x{h}+{x}+{y}")
+            for widget in (toast, frame, body):
+                widget.bind("<Button-1>", lambda _e: self._close_toast())
+            self._toast = toast
+            self._toast_after = self.after(8000, self._close_toast)
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    ctypes.windll.user32.FlashWindow(int(self.winfo_id()), True)
+                except Exception:
+                    pass
+        except tk.TclError:
+            self._toast = None
+
+    def _close_toast(self) -> None:
+        if self._toast_after is not None:
+            try:
+                self.after_cancel(self._toast_after)
+            except tk.TclError:
+                pass
+            self._toast_after = None
+        toast = self._toast
+        self._toast = None
+        if toast is not None:
+            try:
+                toast.destroy()
+            except tk.TclError:
+                pass
+
+    def _notify_completion(self, ok: bool, title: str, message: str) -> None:
+        if self.notify_var.get():
+            self._show_toast(title, message, ok)
+        self._play_notify_sound()
+
+    def _append_input_dirs(self, paths: list[str], replace_default: bool = True) -> int:
+        valid = [str(Path(p)) for p in paths if Path(p).is_dir()]
+        if not valid:
+            return 0
+        if replace_default and self._input_is_default:
+            self.input_dirs.clear()
+            self._input_is_default = False
+        existing = {
+            os.path.normcase(os.path.normpath(p))
+            for p in self.input_dirs
+        }
+        added = 0
+        for p in valid:
+            norm = os.path.normcase(os.path.normpath(p))
+            if norm not in existing:
+                existing.add(norm)
+                self.input_dirs.append(p)
+                added += 1
+        self._input_is_default = False
+        self._sync_input_state()
+        return added
+
+    def _on_drop_paths(self, paths: list[str]) -> None:
+        if self._is_running():
+            return
+        added = self._append_input_dirs(paths, replace_default=True)
+        if added == 0 and paths and not any(Path(p).is_dir() for p in paths):
+            self.drop_hint_var.set("\u041d\u0443\u0436\u043d\u044b \u043f\u0430\u043f\u043a\u0438 (\u0444\u0430\u0439\u043b\u044b \u043f\u0440\u043e\u043f\u0443\u0449\u0435\u043d\u044b)")
+
+    def _add_input_dir(self) -> None:
+        initial = (self.input_dirs[-1] if self.input_dirs else self.input_var.get().strip()) or str(PROJECT_DIR)
+        path = filedialog.askdirectory(initialdir=initial)
+        if not path:
+            return
+        self._append_input_dirs([path], replace_default=True)
+
+    def _remove_input_dir(self) -> None:
+        lb = getattr(self, "input_dirs_listbox", None)
+        if lb is None:
+            return
+        indices = list(lb.curselection())
+        if not indices:
+            return
+        for idx in reversed(indices):
+            if 0 <= idx < len(self.input_dirs):
+                self.input_dirs.pop(idx)
+        self._input_is_default = False
+        self._sync_input_state()
+
+    def _clear_input_dirs(self) -> None:
+        self.input_dirs.clear()
+        self._input_is_default = False
+        self._sync_input_state()
 
     # -- task profiles -------------------------------------------------------
     def _load_profile_store(self) -> None:
@@ -658,6 +895,22 @@ class BatchResizeUI(tk.Tk):
             var.trace_add("write", self._schedule_preview)
 
     def _on_input_path_change(self, *_args) -> None:
+        if not self._syncing_input_dirs:
+            val = self.input_var.get().strip()
+            self._input_is_default = False
+            if val:
+                if len(self.input_dirs) <= 1:
+                    self.input_dirs = [val]
+                else:
+                    norm = os.path.normcase(os.path.normpath(val))
+                    rest = [
+                        p for p in self.input_dirs[1:]
+                        if os.path.normcase(os.path.normpath(p)) != norm
+                    ]
+                    self.input_dirs = [val] + rest
+            elif len(self.input_dirs) <= 1:
+                self.input_dirs = []
+            self._sync_input_listbox()
         if self._input_preview_after is not None:
             try:
                 self.after_cancel(self._input_preview_after)
@@ -1323,14 +1576,18 @@ class BatchResizeUI(tk.Tk):
         return "break"
 
     def _count_files(self):
-        src = Path(self.input_var.get())
+        sources = self._get_input_dirs()
         out_raw = self.output_var.get().strip()
         try:
             dst = Path(out_raw).resolve() if out_raw else None
         except (OSError, RuntimeError):
             dst = None
-        if not src.is_dir():
+        if not sources:
             self.recursive_note.set("\u041f\u0430\u043f\u043a\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430")
+            return
+        missing = [s for s in sources if not s.is_dir()]
+        if missing:
+            self.recursive_note.set(f"\u041f\u0430\u043f\u043a\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430: {missing[0]}")
             return
         self.recursive_note.set("\u041f\u043e\u0434\u0441\u0447\u0451\u0442 \u0438\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439\u2026")
         def count():
@@ -1339,9 +1596,12 @@ class BatchResizeUI(tk.Tk):
                 errors.append((str(path), str(exc)))
             try:
                 from .pipeline import discover
-                files = discover(src, exclude=dst, on_error=on_scan_error)
-                n = len(files)
-                self._events.put(("count", f"\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439: {n} \xb7 \u041e\u0448\u0438\u0431\u043e\u043a \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {len(errors)}"))
+                total = 0
+                for src in sources:
+                    files = discover(src, exclude=dst, on_error=on_scan_error)
+                    total += len(files)
+                prefix = f"\u041f\u0430\u043f\u043e\u043a: {len(sources)} \xb7 " if len(sources) > 1 else ""
+                self._events.put(("count", f"{prefix}\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0439: {total} \xb7 \u041e\u0448\u0438\u0431\u043e\u043a \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {len(errors)}"))
             except Exception as exc:
                 self._events.put(("count", f"\u041e\u0448\u0438\u0431\u043a\u0430 \u0441\u043a\u0430\u043d\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u044f: {exc}"))
         threading.Thread(target=count, daemon=True).start()
@@ -1776,23 +2036,69 @@ class BatchResizeUI(tk.Tk):
 
         return args
 
+    def _args_for_input(self, base_args: list[str], src: str) -> list[str]:
+        args = list(base_args)
+        try:
+            idx = args.index("-i")
+            if idx + 1 < len(args):
+                args[idx + 1] = src
+        except ValueError:
+            pass
+        return args
+
     def _start(self) -> None:
         if self._is_running():
             messagebox.showinfo("batchresize", "\u041e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0430 \u0443\u0436\u0435 \u0432\u044b\u043f\u043e\u043b\u043d\u044f\u0435\u0442\u0441\u044f.")
             return
+        sources = self._get_input_dirs()
+        if not sources:
+            messagebox.showerror(
+                "batchresize",
+                "\u0414\u043e\u0431\u0430\u0432\u044c\u0442\u0435 \u0445\u043e\u0442\u044f \u0431\u044b \u043e\u0434\u043d\u0443 \u0438\u0441\u0445\u043e\u0434\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443.")
+            return
+        dst = Path(self.output_var.get())
+        for src in sources:
+            if not src.is_dir():
+                messagebox.showerror(
+                    "batchresize",
+                    f"\u0418\u0441\u0445\u043e\u0434\u043d\u0430\u044f \u043f\u0430\u043f\u043a\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430:\n{src}")
+                return
+            if src.resolve() == dst.resolve():
+                messagebox.showerror(
+                    "batchresize",
+                    "\u0418\u0441\u0445\u043e\u0434\u043d\u0430\u044f \u043f\u0430\u043f\u043a\u0430 \u0438 \u043f\u0430\u043f\u043a\u0430 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u043e\u0432 \u0434\u043e\u043b\u0436\u043d\u044b \u043e\u0442\u043b\u0438\u0447\u0430\u0442\u044c\u0441\u044f.")
+                return
+            if src.resolve().is_relative_to(dst.resolve()):
+                messagebox.showerror(
+                    "batchresize",
+                    f"\u041f\u0430\u043f\u043a\u0430 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u043e\u0432 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0431\u044b\u0442\u044c \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u0439 \u0438\u043b\u0438 \u0435\u0451 \u0440\u043e\u0434\u0438\u0442\u0435\u043b\u044c\u0441\u043a\u043e\u0439 \u043f\u0430\u043f\u043a\u043e\u0439:\n{src}")
+                return
+
         args = self._build_arguments()
         if args is None:
             return
 
+        self._base_run_args = list(args)
+        self._input_queue = [str(p) for p in sources]
+        self._input_queue_total = len(self._input_queue)
+        self._input_queue_done = 0
+        self._input_queue_errors = 0
+        self._queue_start_time = time.perf_counter()
+
+        first_src = self._input_queue.pop(0)
+        run_args = self._args_for_input(self._base_run_args, first_src)
+
         self._last_warnings = []
         self._log_line("=" * 62)
-        self._log_line(" ".join(args[3:]))
+        if self._input_queue_total > 1:
+            self._log_line(f"[1/{self._input_queue_total}] \u041f\u0430\u043f\u043a\u0430: {first_src}")
+        self._log_line(" ".join(run_args[3:]))
         self.progress.configure(value=0, maximum=100)
         self.view.metrics.set("0 \u0444\u0430\u0439\u043b\u043e\u0432  \xb7  \u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430\u2026")
         self.status_var.set("\u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430 \u043a \u043e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0435\u2026")
         self.stats_var.set("")
         self.threads_var.set("")
-        self._run_process(args, "running")
+        self._run_process(run_args, "running")
 
     def _run_process(self, args: list[str], mode: str) -> None:
         if not Path(args[0]).exists():
@@ -1889,6 +2195,8 @@ class BatchResizeUI(tk.Tk):
                 kind, payload = self._events.get_nowait()
                 if kind == "line":
                     self._handle_line(str(payload))
+                elif kind == "drop":
+                    self._on_drop_paths(list(payload))
                 elif kind == "count":
                     self.recursive_note.set(str(payload))
                 elif kind == "preview":
@@ -1991,6 +2299,30 @@ class BatchResizeUI(tk.Tk):
             self.status_var.set(f"Завершено с ошибками (код {code}) "
                                 f"через {elapsed:.1f} с")
         self._proc = None
+        if self._mode == "running":
+            self._input_queue_done += 1
+            if code != 0 and not self._stopping:
+                self._input_queue_errors += 1
+            if self._input_queue and not self._stopping and not getattr(self, "_closing", False):
+                next_src = self._input_queue.pop(0)
+                idx = self._input_queue_done + 1
+                if hasattr(self, "_cancel_dir"):
+                    self._cancel_dir.cleanup()
+                self._log_line("-" * 62)
+                self._log_line(f"[{idx}/{self._input_queue_total}] \u041f\u0430\u043f\u043a\u0430: {next_src}")
+                run_args = self._args_for_input(self._base_run_args, next_src)
+                self.progress.configure(value=0, maximum=100)
+                self._run_process(run_args, "running")
+                return
+            if self._input_queue_total > 1 and not self._stopping:
+                total_elapsed = time.perf_counter() - self._queue_start_time
+                if self._input_queue_errors:
+                    self.status_var.set(
+                        f"\u041e\u0431\u0440\u0430\u0431\u043e\u0442\u0430\u043d\u043e {self._input_queue_done}/{self._input_queue_total} "
+                        f"\u043f\u0430\u043f\u043e\u043a (\u043e\u0448\u0438\u0431\u043e\u043a: {self._input_queue_errors}) \u0437\u0430 {total_elapsed:.1f} \u0441")
+                else:
+                    self.status_var.set(
+                        f"\u0413\u043e\u0442\u043e\u0432\u043e: {self._input_queue_total} \u043f\u0430\u043f\u043e\u043a \u0437\u0430 {total_elapsed:.1f} \u0441")
         self.view.status_label.configure(foreground=(
             "#A52C25" if code != 0 and not self._stopping
             else "#596981" if self._stopping
@@ -2019,6 +2351,15 @@ class BatchResizeUI(tk.Tk):
         else:
             self.view.metrics.set(self.stats_var.get() or "Обработка завершена")
         self.view.set_running(False)
+        if (self._mode in ("running", "upscale") and not self._stopping
+                and not getattr(self, "_closing", False)):
+            ok = code == 0
+            if self._mode == "upscale":
+                title = "Апскейл завершён" if ok else "Апскейл завершён с ошибками"
+            else:
+                title = "Обработка завершена" if ok else "Обработка завершена с ошибками"
+            message = self.status_var.get() or self.view.metrics.get()
+            self._notify_completion(ok, title, message)
         if code != 0 and not self._stopping and not self.view.log_visible:
             self.view.toggle_log()
         if hasattr(self, "_cancel_dir"):

@@ -394,3 +394,83 @@ def test_modern_size_limit_rejects_bare_byte_integers(app, tmp_path):
         assert seen and "800KB" in seen[0]
     finally:
         gui.messagebox.showerror = orig_show
+
+
+def test_drop_zone_multiple_folders(app, tmp_path):
+    d1 = tmp_path / "folder_a"; d1.mkdir()
+    d2 = tmp_path / "folder_b"; d2.mkdir()
+    d3 = tmp_path / "folder_c"; d3.mkdir()
+    f1 = tmp_path / "not_a_dir.jpg"; f1.write_bytes(b"x")
+
+    # Initial drop replaces default placeholder and ignores non-directories
+    app._on_drop_paths([str(d1), str(f1), str(d2), str(d1)])
+    app.update()
+    assert app._get_input_dirs() == [d1, d2]
+    assert app.input_dirs_listbox.size() == 2
+    assert app.input_var.get() == str(d1)
+
+    # Subsequent drop appends new unique folders
+    app._on_drop_paths([str(d3), str(d2)])
+    app.update()
+    assert app._get_input_dirs() == [d1, d2, d3]
+    assert app.input_dirs_listbox.size() == 3
+
+    # Remove selected middle item
+    app.input_dirs_listbox.selection_set(1)
+    app._remove_input_dir()
+    assert app._get_input_dirs() == [d1, d3]
+
+    # Clear all
+    app._clear_input_dirs()
+    assert app._get_input_dirs() == []
+    assert app.input_var.get() == ""
+    assert app.input_dirs_listbox.size() == 0
+
+
+def test_drop_zone_real_win32_wm_dropfiles(app, tmp_path):
+    import sys
+    import ctypes
+    from ctypes import wintypes
+
+    if sys.platform != "win32":
+        pytest.skip("Windows WM_DROPFILES only")
+
+    d1 = tmp_path / "drop_1"; d1.mkdir()
+    d2 = tmp_path / "drop_2"; d2.mkdir()
+    app.update()
+    target_hwnd = app._drop_tokens[0][0]
+    u32 = ctypes.windll.user32
+    dz = app.input_dirs_listbox
+    pt = wintypes.POINT(dz.winfo_rootx() + 10, dz.winfo_rooty() + 10)
+    u32.ScreenToClient(target_hwnd, ctypes.byref(pt))
+
+    class DROPFILES(ctypes.Structure):
+        _fields_ = [
+            ("pFiles", wintypes.DWORD),
+            ("pt", wintypes.POINT),
+            ("fNC", wintypes.BOOL),
+            ("fWide", wintypes.BOOL),
+        ]
+
+    files_bytes = f"{d1}\x00{d2}\x00\x00".encode("utf-16-le")
+    k32 = ctypes.windll.kernel32
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [ctypes.c_void_p]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    h_drop = k32.GlobalAlloc(0x0042, ctypes.sizeof(DROPFILES) + len(files_bytes))
+    ptr = k32.GlobalLock(h_drop)
+    df = DROPFILES(ctypes.sizeof(DROPFILES), pt, False, True)
+    ctypes.memmove(ptr, ctypes.byref(df), ctypes.sizeof(DROPFILES))
+    ctypes.memmove(ptr + ctypes.sizeof(DROPFILES), files_bytes, len(files_bytes))
+    k32.GlobalUnlock(h_drop)
+
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW(target_hwnd, 0x0233, h_drop, 0)
+    app.after(250, app.quit)
+    app.mainloop()
+
+    assert app._get_input_dirs() == [d1, d2]
+    assert app.input_dirs_listbox.size() == 2

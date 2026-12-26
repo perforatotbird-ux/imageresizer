@@ -37,6 +37,10 @@ PALETTES = {
         'log_bg': '#17243B', 'log_fg': '#E0E8F7', 'log_select': '#365889',
         'hint_info': '#2563EB', 'hint_warn': '#D97706', 'hint_err': '#DC2626', 'hint_ok': '#047857',
         'scale_trough': '#E6ECF6', 'progress_trough': '#E9EDF5', 'check_border': '#7B8DA7',
+        'drop_bg': '#F5F8FF', 'drop_border': '#8AB0EB', 'drop_active': '#2F6EE5',
+        'drop_title': '#234A87', 'drop_muted': '#4B6A9B',
+        'list_bg': '#FFFFFF', 'list_fg': '#1E293B', 'list_select_bg': '#DBEAFE',
+        'list_select_fg': '#1E3A8A', 'list_border': '#CBD9F0',
     },
     'dark': {
         'bg': '#0E1420', 'card_bg': '#172030', 'entry_bg': '#101723',
@@ -53,6 +57,10 @@ PALETTES = {
         'log_bg': '#0B111C', 'log_fg': '#DCE6F7', 'log_select': '#2E4E86',
         'hint_info': '#6EA8FF', 'hint_warn': '#FBBF24', 'hint_err': '#F87171', 'hint_ok': '#34D399',
         'scale_trough': '#28344B', 'progress_trough': '#28344B', 'check_border': '#4C5B75',
+        'drop_bg': '#111C2E', 'drop_border': '#35558A', 'drop_active': '#4C8DFF',
+        'drop_title': '#A8C6FA', 'drop_muted': '#8FA3C4',
+        'list_bg': '#101723', 'list_fg': '#E8EEF8', 'list_select_bg': '#1D3156',
+        'list_select_fg': '#FFFFFF', 'list_border': '#28344B',
     },
     'neon': {
         'bg': '#070D09', 'card_bg': '#0F1812', 'entry_bg': '#09120C',
@@ -69,26 +77,40 @@ PALETTES = {
         'log_bg': '#050B07', 'log_fg': '#B8FFD2', 'log_select': '#155E33',
         'hint_info': '#39FF88', 'hint_warn': '#D4FF4D', 'hint_err': '#FF5C7A', 'hint_ok': '#00FF66',
         'scale_trough': '#14331F', 'progress_trough': '#14331F', 'check_border': '#2E7A4B',
+        'drop_bg': '#0A1A10', 'drop_border': '#1E5C35', 'drop_active': '#00FF66',
+        'drop_title': '#39FF88', 'drop_muted': '#6EC98F',
+        'list_bg': '#09120C', 'list_fg': '#E6FFF0', 'list_select_bg': '#123B24',
+        'list_select_fg': '#39FF88', 'list_border': '#1E4D30',
     },
 }
 
 _THEME_STATE_FILE = Path(__file__).resolve().parents[1] / '.batchresize-ui.json'
 
 
-def _load_theme_name() -> str:
+def _load_ui_state() -> dict:
     try:
         data = json.loads(_THEME_STATE_FILE.read_text(encoding='utf-8'))
-        name = str(data.get('theme', 'light'))
-        return name if name in PALETTES else 'light'
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError, TypeError):
-        return 'light'
+        return {}
+
+
+def _save_ui_state(**updates) -> None:
+    data = _load_ui_state()
+    data.update(updates)
+    try:
+        _THEME_STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _load_theme_name() -> str:
+    name = str(_load_ui_state().get('theme', 'light'))
+    return name if name in PALETTES else 'light'
 
 
 def _save_theme_name(name: str) -> None:
-    try:
-        _THEME_STATE_FILE.write_text(json.dumps({'theme': name}), encoding='utf-8')
-    except OSError:
-        pass
+    _save_ui_state(theme=name)
 
 
 _HEX_DIGITS = frozenset('0123456789abcdef')
@@ -890,6 +912,7 @@ class ModernView:
                         pass
         self.app.log.configure(bg=p['log_bg'],fg=p['log_fg'],insertbackground=p['ink'],
                                selectbackground=p['log_select'])
+        self._recolor_drop_zone(p)
         self.preview_canvas.configure(background=p['preview_bg'],highlightbackground=p['preview_border'])
         if self._preview_data is not None:
             self._draw_preview()
@@ -906,6 +929,25 @@ class ModernView:
                 pass
         if save:
             _save_theme_name(name)
+
+    def _recolor_drop_zone(self,p):
+        """Drop-zone frame and folder listbox follow the active palette."""
+        parts=getattr(self,'_drop_zone_parts',None)
+        if not parts:
+            return
+        try:
+            for key in ('zone','head','lb_frame','btns'):
+                parts[key].configure(bg=p['drop_bg'])
+            parts['zone'].configure(highlightbackground=p['drop_border'],
+                                    highlightcolor=p['drop_active'])
+            parts['title'].configure(bg=p['drop_bg'],fg=p['drop_title'])
+            parts['count'].configure(bg=p['drop_bg'],fg=p['drop_muted'])
+            parts['listbox'].configure(
+                bg=p['list_bg'],fg=p['list_fg'],
+                selectbackground=p['list_select_bg'],selectforeground=p['list_select_fg'],
+                highlightbackground=p['list_border'],highlightcolor=p['drop_active'])
+        except tk.TclError:
+            pass
 
     def _wheel(self,event,units=None):
         # Scroll only the active settings page, never combobox popups/log/summary.
@@ -966,15 +1008,55 @@ class ModernView:
                 row=index//2,column=index%2,sticky='ew',padx=(0,6),pady=2)
         ttk.Label(p,textvariable=a.profile_status_var,style='Muted.TLabel',
                   wraplength=380).grid(row=6,column=0,sticky='w',pady=(2,8))
-        for row,label,var in [(7,'Исходная папка',a.input_var),(9,'Папка результатов',a.output_var)]:
-            self.label(p,row,label)
-            line=ttk.Frame(p);line.grid(row=row+1,column=0,sticky='ew');line.columnconfigure(0,weight=1)
-            self.control(ttk.Entry(line,textvariable=var,width=12)).grid(row=0,column=0,sticky='ew',padx=(0,8))
-            self.control(PillButton(line,text='Обзор…',command=lambda v=var:a._browse(v))).grid(row=0,column=1)
+        self.label(p,7,'Исходные папки')
+        drop_zone=tk.Frame(
+            p,bg='#F5F8FF',highlightthickness=2,
+            highlightbackground='#8AB0EB',highlightcolor='#2F6EE5',
+            padx=10,pady=10)
+        drop_zone.grid(row=8,column=0,sticky='ew',pady=(0,4))
+        drop_zone.columnconfigure(0,weight=1)
+        drop_head=tk.Frame(drop_zone,bg='#F5F8FF')
+        drop_head.grid(row=0,column=0,sticky='ew',pady=(0,6))
+        drop_head.columnconfigure(0,weight=1)
+        drop_title=tk.Label(
+            drop_head,text='Перетащите сюда папки (одну или несколько)',
+            font=('Segoe UI',9,'bold'),fg='#234A87',bg='#F5F8FF',anchor='w')
+        drop_title.grid(row=0,column=0,sticky='w')
+        drop_count=tk.Label(
+            drop_head,textvariable=a.drop_hint_var,
+            font=('Segoe UI',8),fg='#4B6A9B',bg='#F5F8FF',anchor='e')
+        drop_count.grid(row=0,column=1,sticky='e',padx=(8,0))
+        lb_frame=tk.Frame(drop_zone,bg='#F5F8FF')
+        lb_frame.grid(row=1,column=0,sticky='ew')
+        lb_frame.columnconfigure(0,weight=1)
+        a.input_dirs_listbox=tk.Listbox(
+            lb_frame,height=4,activestyle='none',selectmode='extended',
+            exportselection=False,bg='#FFFFFF',fg='#1E293B',
+            selectbackground='#DBEAFE',selectforeground='#1E3A8A',
+            relief='flat',highlightthickness=1,highlightbackground='#CBD9F0',
+            font=('Segoe UI',9))
+        a.input_dirs_listbox.grid(row=0,column=0,sticky='ew')
+        a.input_dirs_listbox.bind('<Delete>',lambda _e:a._remove_input_dir())
+        a.input_dirs_listbox.bind('<BackSpace>',lambda _e:a._remove_input_dir())
+        drop_btns=tk.Frame(drop_zone,bg='#F5F8FF')
+        drop_btns.grid(row=2,column=0,sticky='ew',pady=(8,0))
+        self.control(PillButton(drop_btns,text='+ Добавить папку…',command=a._add_input_dir)).pack(side='left')
+        self.control(PillButton(drop_btns,text='Удалить',command=a._remove_input_dir)).pack(side='left',padx=(6,0))
+        self.control(PillButton(drop_btns,text='Очистить',command=a._clear_input_dirs)).pack(side='left',padx=(6,0))
+        self._drop_zone_parts={
+            'zone':drop_zone,'head':drop_head,'title':drop_title,'count':drop_count,
+            'lb_frame':lb_frame,'listbox':a.input_dirs_listbox,'btns':drop_btns,
+        }
+        a._sync_input_listbox()
+        a._register_drop_zone(drop_zone)
+        self.label(p,9,'Папка результатов')
+        line=ttk.Frame(p);line.grid(row=10,column=0,sticky='ew');line.columnconfigure(0,weight=1)
+        self.control(ttk.Entry(line,textvariable=a.output_var,width=12)).grid(row=0,column=0,sticky='ew',padx=(0,8))
+        self.control(PillButton(line,text='Обзор…',command=lambda v=a.output_var:a._browse(v))).grid(row=0,column=1)
         info=tk.Frame(p,bg='#EEF4FF',padx=14,pady=12)
         info.grid(row=11,column=0,sticky='ew',pady=(12,8))
         tk.Label(info,text='Оригиналы — отдельно',font=('Segoe UI',10,'bold'),fg='#234A87',bg='#EEF4FF',anchor='w').pack(anchor='w')
-        tk.Label(info,text='Подпапки сканируются автоматически.\nВ папке результатов создаётся папка с именем исходной папки\nи сохраняется вся иерархия вложенных папок.',font=('Segoe UI',9),fg='#335687',bg='#EEF4FF',justify='left').pack(anchor='w',pady=(5,0))
+        tk.Label(info,text='Подпапки сканируются автоматически.\nВ папке результатов создаётся папка с именем каждой исходной папки\nи сохраняется вся иерархия вложенных папок.',font=('Segoe UI',9),fg='#335687',bg='#EEF4FF',justify='left').pack(anchor='w',pady=(5,0))
         self.label(p,12,'Лимит файлов')
         line=ttk.Frame(p);line.grid(row=13,column=0,sticky='ew')
         self.control(ttk.Entry(line,textvariable=a.limit_var,width=9)).pack(side='left')
@@ -1167,8 +1249,21 @@ class ModernView:
         self.check(p,11,'Пытаться читать усечённые JPEG',a.truncated_var)
         self.check(p,12,'Оптимизировать таблицы Huffman',a.huffman_var)
         self.check(p,13,'fsync перед публикацией результата',a.fsync_var)
-        ttk.Label(p,text=f'Python рабочего процесса:\n{a.worker}',style='Muted.TLabel',wraplength=390).grid(row=14,column=0,sticky='w',pady=(8,0))
-        nav_box=ttk.Frame(p);nav_box.grid(row=15,column=0,sticky='ew',pady=(14,4))
+        self.label(p,14,'Уведомления по окончании обработки')
+        self.check(p,15,'Показывать всплывающее уведомление',a.notify_var)
+        self.check(p,16,'Звуковой сигнал по завершении',a.notify_sound_var)
+        snd_row=ttk.Frame(p);snd_row.grid(row=17,column=0,sticky='ew',pady=(4,2))
+        ttk.Label(snd_row,text='Звук:',style='Muted.TLabel').pack(side='left',padx=(0,8))
+        sound_labels=list(a.NOTIFY_SOUND_LABELS.values())
+        a.notify_sound_combo=self.control(ttk.Combobox(
+            snd_row,state='readonly',width=22,
+            values=sound_labels,textvariable=a.notify_sound_label_var))
+        a.notify_sound_combo.pack(side='left')
+        a.notify_sound_combo.bind('<<ComboboxSelected>>',a._on_notify_sound_change)
+        ttk.Label(p,text='Уведомление и звук срабатывают, когда все папки обработаны (в том числе с ошибками).',
+                  style='Muted.TLabel',wraplength=380).grid(row=18,column=0,sticky='w',pady=(2,0))
+        ttk.Label(p,text=f'Python рабочего процесса:\n{a.worker}',style='Muted.TLabel',wraplength=390).grid(row=19,column=0,sticky='w',pady=(8,0))
+        nav_box=ttk.Frame(p);nav_box.grid(row=20,column=0,sticky='ew',pady=(14,4))
         PillButton(nav_box,text='← Назад: Качество JPEG',command=lambda:self.show_page(2)).pack(side='left')
 
     def _upscale(self,p):
